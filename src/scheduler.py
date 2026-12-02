@@ -84,11 +84,32 @@ def _run_payouts_job() -> None:
 
 
 def _expire_pending_payments_job() -> None:
-    """Cancela pedidos em status 'awaiting_payment' criados há mais de 30 minutos."""
+    """Resolve pedidos parados em 'awaiting_payment' há mais de 30 minutos.
+
+    ⚠️ NÃO cancela às cegas: antes, PERGUNTA pro Asaas se a cobrança foi paga.
+
+    Por que isso existe (02/12/2026, pedido #1030): o webhook era o ÚNICO
+    caminho capaz de aprovar um pagamento. Webhook perdido — ou evento não
+    assinado no painel do Asaas — deixava o pedido preso pra sempre, com o
+    cliente possivelmente cobrado e a loja sem saber que vendeu. E este job
+    cancelaria justamente esse pedido, apagando a venda e o dinheiro junto.
+    O `get_payment()` do Asaas já existia no código, sem nenhum chamador.
+
+    Agora, pedido a pedido:
+      • pago no Asaas        -> aprova (a MESMA função que o webhook usa)
+      • em análise de risco  -> não mexe, espera o Asaas decidir
+      • resto / sem cobrança -> cancela por timeout, como antes
+
+    O cancelamento em bloco saiu porque cada pedido agora tem desfecho próprio.
+    """
     import os
     from datetime import datetime, timedelta, timezone
 
-    logger.info("[SCHEDULER] Iniciando expiração de pedidos awaiting_payment")
+    # Esta linha é o recibo de que o job RODOU. Até 02/12/2026 não dava pra
+    # saber: 'payment_timeout' nunca apareceu uma vez no banco, e não havia
+    # como distinguir "nunca teve pedido parado" de "o job nunca rodou".
+    logger.info("[SCHEDULER] Expiração/reconciliação de pagamentos: iniciando")
+    aprovados = cancelados = esperando = 0
     try:
         from supabase import create_client as _create_client
         _url = os.environ.get("SUPABASE_URL")
@@ -98,15 +119,90 @@ def _expire_pending_payments_job() -> None:
             return
         _sb = _create_client(_url, _key)
         threshold = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
-        result = _sb.table("orders").update({
-            "status": "cancelled",
-            "cancellation_reason": "payment_timeout",
-        }).eq("status", "awaiting_payment").lt("created_at", threshold).execute()
-        expired_count = len(result.data) if result.data else 0
-        if expired_count:
-            logger.info("[SCHEDULER] %d pedido(s) expirado(s) por timeout de pagamento", expired_count)
-        else:
-            logger.info("[SCHEDULER] Nenhum pedido para expirar")
+        parados = _sb.table("orders").select("*").eq(
+            "status", "awaiting_payment").lt("created_at", threshold).execute()
+        if not parados.data:
+            logger.info("[SCHEDULER] Nenhum pedido parado para resolver")
+            return
+
+        from .utils import asaas
+        from .routes.payment import (aprovar_pedido_asaas, ASAAS_STATUS_PAGOS,
+                                     ASAAS_STATUS_INDEFINIDOS)
+
+        for pedido in parados.data:
+            pid = pedido.get("id")
+            numero = pedido.get("numero")
+            txid = pedido.get("id_transacao_mp")
+            provider = (pedido.get("payment_provider") or "").lower()
+
+            # Só o Asaas sabemos consultar. Pedido de outro provedor (ou sem
+            # cobrança criada) segue a regra antiga: vence e cancela.
+            status_asaas = None
+            if provider == "asaas" and txid and asaas.is_configured():
+                try:
+                    ok, dados = asaas.get_payment(txid)
+                    if ok:
+                        status_asaas = (dados.get("status") or "").upper()
+                    elif dados.get("_http_status") == 404:
+                        # A cobrança NÃO EXISTE no Asaas. Isso é RESPOSTA, não
+                        # falha: sem cobrança não houve pagamento, então o
+                        # pedido pode vencer normalmente (cai no cancelamento
+                        # lá embaixo). Visto de verdade no #1030 (02/12/2026):
+                        # o pedido guardava `pay_0_0aumrwl7zxq6u0` e essa
+                        # cobrança não estava na conta. Sem esta saída o
+                        # pedido ficaria preso PRA SEMPRE, porque o ramo de
+                        # baixo (dúvida) nunca cancela.
+                        status_asaas = "NAO_EXISTE_NO_ASAAS"
+                        logger.warning(
+                            "[SCHEDULER] Pedido #%s: cobrança %s não existe no Asaas — vai vencer",
+                            numero, txid)
+                    else:
+                        # Não deu pra perguntar. NÃO cancela por dúvida: um
+                        # timeout de rede não pode apagar uma venda paga.
+                        logger.warning(
+                            "[SCHEDULER] Pedido #%s: Asaas não respondeu (%s) — deixando parado",
+                            numero, dados)
+                        esperando += 1
+                        continue
+                except Exception:
+                    logger.exception(
+                        "[SCHEDULER] Pedido #%s: erro ao consultar o Asaas — deixando parado", numero)
+                    esperando += 1
+                    continue
+
+            if status_asaas in ASAAS_STATUS_PAGOS:
+                # Pago e ninguém soube. É exatamente o caso que este job
+                # existia pra destruir e agora resgata.
+                try:
+                    if aprovar_pedido_asaas(pedido, txid, origem="reconciliacao"):
+                        aprovados += 1
+                        logger.warning(
+                            "[SCHEDULER] 🎉 Pedido #%s estava PAGO (%s) e preso em awaiting_payment "
+                            "— aprovado pela reconciliação. Webhook não chegou.",
+                            numero, status_asaas)
+                except Exception:
+                    logger.exception(
+                        "[SCHEDULER] Pedido #%s: falha ao aprovar na reconciliação", numero)
+                continue
+
+            if status_asaas in ASAAS_STATUS_INDEFINIDOS:
+                esperando += 1
+                logger.info(
+                    "[SCHEDULER] Pedido #%s em %s no Asaas — não cancela, aguarda decisão",
+                    numero, status_asaas)
+                continue
+
+            _sb.table("orders").update({
+                "status": "cancelled",
+                "cancellation_reason": "payment_timeout",
+            }).eq("id", pid).eq("status", "awaiting_payment").execute()
+            cancelados += 1
+            logger.info("[SCHEDULER] Pedido #%s cancelado por timeout (Asaas: %s)",
+                        numero, status_asaas or "não consultado")
+
+        logger.info(
+            "[SCHEDULER] Pagamentos resolvidos: %d aprovado(s), %d cancelado(s), %d aguardando",
+            aprovados, cancelados, esperando)
     except Exception:
         logger.exception("[SCHEDULER] Erro no job de expiração de pagamentos")
 

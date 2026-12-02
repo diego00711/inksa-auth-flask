@@ -62,6 +62,14 @@ def _request(method: str, path: str, json_body: dict | None = None, params: dict
             data = {"raw": resp.text[:500]}
         if resp.status_code >= 400:
             logger.warning("Asaas %s %s -> %s: %s", method, path, resp.status_code, data)
+            # O código HTTP vai junto porque "não existe" (404) é uma RESPOSTA,
+            # e sem ele vira indistinguível de "não consegui perguntar"
+            # (timeout, 500). Quem reconcilia precisa saber a diferença: no
+            # 404 pode cancelar o pedido, no timeout NÃO pode.
+            if isinstance(data, dict):
+                data = {**data, "_http_status": resp.status_code}
+            else:
+                data = {"raw": data, "_http_status": resp.status_code}
             return False, data
         return True, data
     except requests.RequestException as e:

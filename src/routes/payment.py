@@ -2081,6 +2081,73 @@ def mercadopago_webhook():
     return jsonify({"status": "ok"}), 200
 
 
+# Status do Asaas que significam DINHEIRO ENTROU. RECEIVED é o PIX;
+# CONFIRMED é o cartão aprovado (o valor cai no saldo depois, mas a venda já
+# vale); RECEIVED_IN_CASH é baixa manual no painel.
+ASAAS_STATUS_PAGOS = ('RECEIVED', 'CONFIRMED', 'RECEIVED_IN_CASH')
+
+# Cartão em análise de risco: NÃO é recusa e NÃO é pagamento. Não dá pra
+# aprovar nem pra cancelar — tem que esperar o Asaas decidir.
+ASAAS_STATUS_INDEFINIDOS = ('AWAITING_RISK_ANALYSIS',)
+
+
+def aprovar_pedido_asaas(pedido, payment_id, origem='webhook'):
+    """Aplica a aprovação de um pedido pago no Asaas: divide o dinheiro, ativa
+    o pedido para o restaurante e avisa a loja.
+
+    PONTO ÚNICO, de propósito. Até 02/12/2026 esta conta morava SÓ dentro do
+    webhook, e o pedido #1030 mostrou o buraco: se o webhook não chega, não
+    existia nenhum outro caminho capaz de aprovar um pedido que o cliente
+    pagou — e `get_payment()` do Asaas estava no código sem nenhum chamador.
+    Agora o job de expiração (scheduler) também aprova, e as duas entradas
+    usam exatamente esta função. Duplicar a divisão do dinheiro em dois
+    lugares é o erro que este arquivo já cometeu antes (ver o comentário dos
+    dois caminhos de gravação do pedido, mais acima).
+
+    `pedido` é a linha inteira da tabela orders, já lida.
+    Devolve True se aprovou agora, False se já estava aprovada.
+
+    A trava de duplicidade é lê-e-confere, não é atômica: webhook e job
+    caindo no mesmo instante podem os dois passar. Não dá dinheiro dobrado —
+    o UPDATE grava valores calculados, não soma — mas a loja pode receber o
+    aviso duas vezes. Não fiz trava no banco porque `status_pagamento` é NULL
+    nos pedidos não pagos, e em Postgres `<> 'approved'` com NULL não casa:
+    o filtro excluiria justamente os pedidos que precisam ser aprovados.
+    """
+    pedido_id = pedido.get('id')
+    if pedido.get('status_pagamento') == 'approved':
+        logging.info(f"⚠️ Pedido {pedido_id} já aprovado — ignorando ({origem})")
+        return False
+
+    valor_itens = float(pedido.get('total_amount_items') or 0)
+    # Retirada vem congelada no pedido (ver o outro webhook logo acima).
+    _retirada = bool(pedido.get('is_pickup'))
+    comissao = float(calculate_platform_commission(
+        valor_itens, pedido.get('restaurant_id'), retirada=_retirada))
+    fee = float(pedido.get('delivery_fee') or 0)
+    # Cupom da própria loja sai do repasse dela (gravado no pedido).
+    _desc_parc = float(pedido.get('desconto_parceiro') or 0)
+    # Entrega própria: o frete é da loja, não de entregador nenhum.
+    repasse_rest, courier, margem = _split_online(
+        valor_itens, fee, pedido.get('delivery_distance_km'), comissao, _desc_parc,
+        # Retirada: sem entregador Inksa, mesmo ramo da entrega própria.
+        (_retirada or _entrega_propria(pedido.get('restaurant_id'))))
+    supabase_client.table('orders').update({
+        'status': 'pending',  # ativa o pedido para o restaurante
+        'status_pagamento': 'approved',
+        'comissao_plataforma': round(comissao, 2),
+        'valor_repassado_restaurante': repasse_rest,
+        'valor_repassado_entregador': courier,
+        'margem_frete': margem,
+        'id_transacao_mp': str(payment_id),
+        'payment_provider': 'asaas',
+    }).eq('id', pedido_id).execute()
+    logging.info(f"🎉 Pedido {pedido_id} APROVADO via Asaas ({origem})")
+    # A loja PRECISA saber agora. Ver o porquê em _avisar_loja_pedido_pago.
+    _avisar_loja_pedido_pago(pedido_id, pedido.get('restaurant_id'))
+    return True
+
+
 # ─── WEBHOOK DO ASAAS ────────────────────────────────────────────────────────
 @mp_payment_bp.route('/pagamentos/webhook_asaas', methods=['POST'])
 def asaas_webhook():
@@ -2117,36 +2184,10 @@ def asaas_webhook():
                 return jsonify({"status": "order_not_found"}), 200
 
             pedido = resp.data[0]
-            if pedido.get('status_pagamento') == 'approved':
-                logging.info(f"⚠️ Pedido {pedido_id} já aprovado — webhook duplicado ignorado")
+            # A conta do dinheiro mora em aprovar_pedido_asaas — o job de
+            # expiração chama a MESMA função quando reconcilia.
+            if not aprovar_pedido_asaas(pedido, payment_id, origem=event):
                 return jsonify({"status": "already_processed"}), 200
-
-            valor_itens = float(pedido.get('total_amount_items') or 0)
-            # Retirada vem congelada no pedido (ver o outro webhook logo acima).
-            _retirada_wh = bool(pedido.get('is_pickup'))
-            comissao = float(calculate_platform_commission(
-                valor_itens, pedido.get('restaurant_id'), retirada=_retirada_wh))
-            fee = float(pedido.get('delivery_fee') or 0)
-            # Cupom da própria loja sai do repasse dela (gravado no pedido).
-            _desc_parc = float(pedido.get('desconto_parceiro') or 0)
-            # Entrega própria: o frete é da loja, não de entregador nenhum.
-            repasse_rest, courier, margem = _split_online(
-                valor_itens, fee, pedido.get('delivery_distance_km'), comissao, _desc_parc,
-                # Retirada: sem entregador Inksa, mesmo ramo da entrega própria.
-                (_retirada_wh or _entrega_propria(pedido.get('restaurant_id'))))
-            supabase_client.table('orders').update({
-                'status': 'pending',  # ativa o pedido para o restaurante
-                'status_pagamento': 'approved',
-                'comissao_plataforma': round(comissao, 2),
-                'valor_repassado_restaurante': repasse_rest,
-                'valor_repassado_entregador': courier,
-                'margem_frete': margem,
-                'id_transacao_mp': str(payment_id),
-                'payment_provider': 'asaas',
-            }).eq('id', pedido_id).execute()
-            logging.info(f"🎉 Pedido {pedido_id} APROVADO via Asaas ({event})")
-            # A loja PRECISA saber agora. Ver o porquê em _avisar_loja_pedido_pago.
-            _avisar_loja_pedido_pago(pedido_id, pedido.get('restaurant_id'))
 
         elif event == 'PAYMENT_REFUNDED':
             supabase_client.table('orders').update({
