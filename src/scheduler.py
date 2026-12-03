@@ -8,6 +8,7 @@ Concurrency safety (Render multi-dyno):
   Uses pg_try_advisory_lock so only one instance processes payouts
   even when multiple dynos fire the job simultaneously.
 """
+import datetime as _dt
 import logging
 import os
 
@@ -915,6 +916,15 @@ def start_scheduler(app=None) -> None:
         name="Avisa parceiro cuja loja nao aparece pro cliente",
         replace_existing=True,
         misfire_grace_time=300,
+        # Roda logo depois de subir, e nao so daqui a 30 min: o valor do aviso
+        # e chegar ENQUANTO a loja ainda esta no horario dela. Esperar meia
+        # hora faz o Divino (fecha 22h) perder a noite inteira.
+        #
+        # ⚠️ O teto de 1 por loja por dia vive em MEMORIA. Entao cada DEPLOY
+        # re-arma este disparo: dois deploys no mesmo dia podem mandar dois
+        # avisos pro mesmo parceiro. E o preco de nao criar tabela so pra
+        # isso. Se um dia o ritmo de deploy subir, o teto tem que ir pro banco.
+        next_run_time=_dt.datetime.now() + _dt.timedelta(seconds=45),
     )
     logger.info("[SCHEDULER] Aviso de loja invisivel: a cada 30 minutos")
     _scheduler.add_job(
