@@ -107,6 +107,19 @@ _DEFAULTS: dict[str, Decimal] = {
     # (todos no raio veem, padrão atual), 1 = atribuição (oferta ao mais
     # próximo com timeout). offer_seconds: tempo da oferta. decline_cooldown_min:
     # minutos sem receber ofertas após RECUSAR.
+    # PAUSA GERAL DA PLATAFORMA. 1 = nenhum pedido novo entra; 0 = normal.
+    #
+    # ⚠️ Existia como interruptor no admin desde sempre, prometendo "bloqueia
+    # acesso de clientes e parceiros", e NÃO FAZIA NADA: a chave nunca esteve
+    # nesta lista nem na cópia do _normalize, que é a armadilha das "duas
+    # listas" descrita logo acima. Ligar e achar que a plataforma parou é pior
+    # que não ter o botão.
+    #
+    # Hoje ele faz uma coisa só, e é a que importa: recusa a CRIAÇÃO de pedido
+    # nos dois caminhos do payment.py. Não desloga ninguém, não esconde a
+    # vitrine e não derruba o painel do parceiro — pedido em andamento segue
+    # até o fim.
+    "platform_maintenance_mode":    Decimal("0"),
     "dispatch_assign_enabled":      Decimal("1"),
     "dispatch_offer_seconds":       Decimal("30"),
     "dispatch_decline_cooldown_min": Decimal("15"),
@@ -287,6 +300,7 @@ def _normalize(rows: list[tuple[str, str]]) -> dict[str, Decimal]:
               "delivery_base_fee", "delivery_per_km_fee", "platform_max_delivery_radius",
               "delivery_radius_bike_km", "delivery_radius_moto_km", "delivery_radius_carro_km",
               "delivery_radius_utilitario_km",
+              "platform_maintenance_mode",
               "dispatch_assign_enabled", "dispatch_offer_seconds", "dispatch_decline_cooldown_min",
               "dispatch_weight_distance", "dispatch_weight_idle", "dispatch_weight_rating",
               "dispatch_weight_balance", "dispatch_idle_target_minutes", "dispatch_daily_target",

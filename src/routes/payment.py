@@ -570,6 +570,78 @@ def _excede_limite_de_itens(restaurant_id, itens):
         return False, None
 
 
+def _abaixo_do_minimo(restaurant_id, subtotal_itens):
+    """(True, mensagem) quando o pedido não alcança o pedido mínimo da loja.
+
+    A loja digita esse valor no painel dela ("Pedido Mínimo (R$)"). Até
+    03/12/2026 o número era GRAVADO, DEVOLVIDO pela API e IGNORADO por todo
+    mundo: três parceiros (Jean Tadei R$35, Burguer Recanto R$30, Ka Lanches
+    R$22) tinham um mínimo configurado e a plataforma aceitava qualquer valor.
+    Ninguém reclamou porque nenhum pedido chegou a cair abaixo — a conferência
+    no banco deu 0 em 5 pedidos. Ou seja: a promessa nunca tinha sido testada,
+    e ia quebrar no primeiro carrinho pequeno.
+
+    O mínimo vale sobre os ITENS, sem o frete: é o que entra pra loja. E vale
+    também na retirada — quem digitou o número estava falando do esforço da
+    cozinha, não do deslocamento.
+
+    Fail-open igual às outras travas deste arquivo: se não der pra checar,
+    deixa passar. Melhor a loja recusar um pedido do que derrubar o checkout
+    de todo mundo por um hiccup de banco.
+
+    ⚠️ O subtotal aqui é o que o app mandou. Quem confere preço contra o
+    cardápio é `_validar_itens_e_total`, depois — um cliente que inflasse este
+    número pra furar o mínimo seria barrado lá, por divergência de preço. Esta
+    trava é sobre respeitar a regra da loja, não sobre dinheiro.
+    """
+    if not restaurant_id:
+        return False, None
+    try:
+        sub = float(subtotal_itens or 0)
+        if sub <= 0:
+            return False, None
+        r = (supabase_client.table('restaurant_profiles')
+             .select('minimum_order, restaurant_name')
+             .eq('id', str(restaurant_id)).single().execute())
+        minimo = float((r.data or {}).get('minimum_order') or 0)
+        if minimo > 0 and sub < minimo:
+            nome = (r.data or {}).get('restaurant_name') or 'Esta loja'
+            # Vírgula SÓ nos números. Um .replace('.', ',') na frase inteira
+            # comeria o ponto final e o ponto do nome da loja ("Cia. do Açaí").
+            _rs = lambda v: f"{v:.2f}".replace('.', ',')
+            return True, (
+                f"{nome} atende pedidos a partir de R$ {_rs(minimo)} em produtos "
+                f"(sem o frete). Faltam R$ {_rs(minimo - sub)} no seu carrinho."
+            )
+        return False, None
+    except Exception as e:
+        logging.warning(f"⚠️ Não deu pra checar o pedido mínimo de {restaurant_id}: {e}")
+        return False, None
+
+
+def _plataforma_em_manutencao() -> bool:
+    """True quando o admin ligou a pausa geral (platform_maintenance_mode).
+
+    Recusa só a CRIAÇÃO de pedido. Pedido já criado segue o fluxo normal até a
+    entrega — pausar o meio do caminho deixaria cliente pago sem comida.
+
+    Fail-open: erro na leitura = plataforma aberta. Uma falha de banco não pode
+    virar apagão comercial.
+    """
+    try:
+        from ..utils.platform_settings import get_settings
+        return float(get_settings().get('platform_maintenance_mode') or 0) >= 1
+    except Exception as e:
+        logging.warning(f"⚠️ Não deu pra ler o modo de manutenção: {e}")
+        return False
+
+
+_MSG_MANUTENCAO = (
+    "O Inksa está em manutenção e não está aceitando pedidos novos agora. "
+    "Seu carrinho fica guardado — tente de novo em alguns minutos."
+)
+
+
 _RESTAURANT_CLOSED_RESPONSE = (
     # "erro" (padrão do payment.py) + "error" (o que o processResponse do app
     # cliente lê) — assim a mensagem amigável aparece de fato no toast.
@@ -593,6 +665,15 @@ def criar_preferencia_mercado_pago():
         if sdk is None:
             logging.error("❌ SDK do Mercado Pago não inicializado!")
             return jsonify({"erro": "Serviço de pagamento indisponível. Credenciais do Mercado Pago ausentes."}), 503
+
+        # 🔒 PAUSA GERAL DA PLATAFORMA (interruptor do admin). Vem ANTES de
+        # tudo: se o Inksa está parado, não faz sentido checar loja, frete ou
+        # entregador. 503 = indisponível agora, tente de novo — o app trata
+        # como aviso, não como erro do cliente.
+        if _plataforma_em_manutencao():
+            logging.warning("⛔ Pedido recusado: plataforma em manutenção.")
+            return jsonify({"erro": _MSG_MANUTENCAO, "error": _MSG_MANUTENCAO,
+                            "error_code": "PLATFORM_MAINTENANCE"}), 503
 
         dados_pedido = request.json
         logging.info(f"📦 Dados recebidos: {dados_pedido}")
@@ -653,6 +734,14 @@ def criar_preferencia_mercado_pago():
             logging.info(f"⛔ Pedido barrado por limite de itens: {_msg}")
             return jsonify({"erro": _msg, "error": _msg,
                             "error_code": "MAX_ITEMS_EXCEEDED"}), 409
+
+        # 🔒 Trava: carrinho abaixo do pedido mínimo da loja.
+        _curto, _msg_min = _abaixo_do_minimo(
+            dados_pedido.get('restaurant_id'), dados_pedido.get('total_amount_items'))
+        if _curto:
+            logging.info(f"⛔ Pedido barrado por pedido mínimo: {_msg_min}")
+            return jsonify({"erro": _msg_min, "error": _msg_min,
+                            "error_code": "BELOW_MINIMUM_ORDER"}), 409
 
         # 🆕 PASSO 1: CRIAR O PEDIDO NO BANCO PRIMEIRO!
         import uuid
@@ -1491,6 +1580,15 @@ def processar_pagamento_cartao():
         if sdk is None:
             return jsonify({"erro": "Serviço de pagamento indisponível."}), 503
 
+        # 🔒 MESMA pausa geral do outro caminho de criação. PAUSA GERAL DA PLATAFORMA (interruptor do admin). Vem ANTES de
+        # tudo: se o Inksa está parado, não faz sentido checar loja, frete ou
+        # entregador. 503 = indisponível agora, tente de novo — o app trata
+        # como aviso, não como erro do cliente.
+        if _plataforma_em_manutencao():
+            logging.warning("⛔ Pedido recusado: plataforma em manutenção.")
+            return jsonify({"erro": _MSG_MANUTENCAO, "error": _MSG_MANUTENCAO,
+                            "error_code": "PLATFORM_MAINTENANCE"}), 503
+
         d = request.json or {}
         token = d.get('token')
         payment_method_id = d.get('payment_method_id')
@@ -1612,6 +1710,14 @@ def processar_pagamento_cartao():
             logging.info(f"⛔ Pedido (cartão) barrado por limite de itens: {_msg}")
             return jsonify({"erro": _msg, "error": _msg,
                             "error_code": "MAX_ITEMS_EXCEEDED"}), 409
+
+        # ⚠️ MESMA trava do outro caminho. Este arquivo grava pedido em DUAS
+        # funções, e regra que entra só numa vira buraco — é a lição do arquivo.
+        _curto, _msg_min = _abaixo_do_minimo(d.get('restaurant_id'), d.get('total_amount_items'))
+        if _curto:
+            logging.info(f"⛔ Pedido (cartão) barrado por pedido mínimo: {_msg_min}")
+            return jsonify({"erro": _msg_min, "error": _msg_min,
+                            "error_code": "BELOW_MINIMUM_ORDER"}), 409
 
         # 1) Cria o pedido (aguardando pagamento)
         import uuid
