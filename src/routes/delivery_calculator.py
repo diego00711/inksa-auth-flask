@@ -327,6 +327,16 @@ def calculate_delivery_fee():
                 _peso_resp, restaurant_data.get('latitude'),
                 restaurant_data.get('longitude'), s,
                 distancia_km=distance_km)
+            # Cliente montando carrinho e NINGUÉM online: deixa o sinal pro
+            # scheduler chamar os entregadores antes do pedido existir.
+            # Só ANOTA — não envia, não consulta banco. O envio aqui dentro
+            # custaria o tempo do FCM no caminho crítico do checkout.
+            # `_cap_total` zero é estrutural e não vale aviso.
+            if _cap_total and not _cap_online:
+                from ..utils.acordar_entregador import registrar_carrinho_sem_entregador
+                registrar_carrinho_sem_entregador(
+                    _peso_resp, restaurant_data.get('latitude'),
+                    restaurant_data.get('longitude'), distance_km)
 
         result = {
             "status": "success",

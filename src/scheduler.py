@@ -274,6 +274,24 @@ def _expire_pending_payments_job() -> None:
                 pass
 
 
+def _prealerta_entregador_job() -> None:
+    """Chama entregador quando há carrinho em andamento e ninguém online.
+
+    O trabalho todo mora em utils/acordar_entregador.py, inclusive o porquê de
+    a rota do frete só anotar e este job é que enviar. Aqui fica só o laço.
+
+    Calado quando não há nada: este job roda 720 vezes por dia e quase sempre
+    volta na primeira linha. Logar cada passagem afogaria o log do Render.
+    """
+    try:
+        from .utils.acordar_entregador import despachar_prealerta
+        r = despachar_prealerta()
+        if r.get("enviados"):
+            logger.info("[SCHEDULER] Pre-alerta: %s", r)
+    except Exception:
+        logger.exception("[SCHEDULER] Erro no pre-alerta de entregador")
+
+
 def _carrinho_abandonado_job() -> None:
     """Lembrete de carrinho parado. Ver src/logic/carrinho_abandonado.py.
 
@@ -835,6 +853,20 @@ def start_scheduler(app=None) -> None:
         misfire_grace_time=300,
     )
     logger.info("[SCHEDULER] Lembrete de carrinho: a cada 10 minutos")
+    # 2 min, e não 10: o valor do pré-alerta é a VANTAGEM que ele dá ao
+    # entregador. Checar de 10 em 10 jogaria fora metade dessa vantagem.
+    # Barato: na imensa maioria das rodadas não há sinal e a função volta
+    # na primeira linha, sem tocar no banco.
+    _scheduler.add_job(
+        func=_prealerta_entregador_job,
+        trigger="interval",
+        minutes=2,
+        id="prealerta_entregador",
+        name="Chama entregador quando ha carrinho e ninguem online",
+        replace_existing=True,
+        misfire_grace_time=60,
+    )
+    logger.info("[SCHEDULER] Pre-alerta de entregador: a cada 2 minutos")
     _dispatch_secs = int(os.environ.get("DISPATCH_TICK_SECONDS", "10"))
     _scheduler.add_job(
         func=_dispatch_tick_job,
