@@ -306,8 +306,43 @@ def _is_within_hours(opening_hours, now) -> bool:
     return _check(today) or _check(prev, so_madrugada=True)
 
 
+# Quanto tempo sem heartbeat até considerarmos que NÃO TEM NINGUÉM na loja.
+# Uma constante só, usada pelos DOIS jobs que dependem disso (_apply_opening_
+# hours_job e _close_stale_restaurants_job) — se cada um tiver o seu número,
+# eles divergem e a loja fica num estado que nenhum dos dois explica.
+# O painel do parceiro pinga a cada 4 min enquanto estiver aberto, então 45 min
+# são 11 pings perdidos: folga de sobra pra queda de internet ou recarregar a
+# página. ⚠️ No app Android com a tela apagada o timer do webview estrangula e
+# o ping pode parar — por isso a folga é larga e não apertada.
+MINUTOS_SEM_SINAL_PARA_FECHAR = 45
+
+# Quem some por mais tempo que isto não é um parceiro distraído, é um parceiro
+# que PAROU. A diferença importa porque ele continua sendo fechado pelo sistema,
+# mas NÃO leva push: "sua loja saiu do ar" para quem largou a plataforma há dois
+# meses é mensagem automática sem sentido, e queima o canal pro dia em que
+# alguém de verdade precisar falar com ele. Esse caso é telefonema, não push.
+DIAS_PARA_CONSIDERAR_PARCEIRO_ATIVO = 7
+
+
 def _apply_opening_hours_job() -> None:
-    """A cada poucos minutos, abre/fecha restaurantes com hours_auto ligado."""
+    """A cada poucos minutos, abre/fecha restaurantes com hours_auto ligado.
+
+    ⚠️ O horário SOZINHO não abre mais a loja. A loja só abre se o painel do
+    parceiro estiver dando sinal de vida (heartbeat recente).
+
+    Por que mudou (02/12/2026): a Mister fast-food estava com hours_auto e
+    apareceu ABERTA na vitrine por horário enquanto o painel dela não dava
+    sinal havia 32 horas. O cliente pediu, pagou R$45 no cartão, esperou 33
+    minutos, ninguém aceitou e ele cancelou. Loja aberta no site e ninguém
+    atrás do balcão é pior que loja fechada: a fechada não cobra do cliente.
+
+    Reparar que o job irmão (_close_stale_restaurants_job) JÁ fechava loja sem
+    sinal — mas pulava de propósito as de hours_auto, "porque o job de horário
+    cuida". O job de horário não cuidava: ele só olhava o relógio. Era um ponto
+    cego entre os dois, e ninguém era dono dele.
+
+    Fechar continua sendo só pelo relógio: fora do horário, fecha sempre.
+    """
     from datetime import datetime
     try:
         from zoneinfo import ZoneInfo
@@ -317,6 +352,9 @@ def _apply_opening_hours_job() -> None:
 
     from .utils.helpers import get_db_connection
     conn = None
+    # Fora do try de propósito: o laço de avisos lá embaixo roda mesmo se o
+    # banco explodir no meio, e `avisar` precisa existir nessa hora.
+    avisar = []
     try:
         conn = get_db_connection()
         if not conn:
@@ -325,21 +363,52 @@ def _apply_opening_hours_job() -> None:
         import psycopg2.extras
         with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
             cur.execute(
-                "SELECT id, is_open, opening_hours FROM restaurant_profiles WHERE hours_auto = true"
+                """SELECT id, restaurant_name, is_open, opening_hours, fcm_token,
+                          (last_heartbeat IS NOT NULL
+                           AND last_heartbeat > NOW() - make_interval(mins => %s)) AS presente,
+                          (last_heartbeat IS NOT NULL
+                           AND last_heartbeat > NOW() - make_interval(days => %s)) AS ativo_recente
+                     FROM restaurant_profiles
+                    WHERE hours_auto = true""",
+                (MINUTOS_SEM_SINAL_PARA_FECHAR, DIAS_PARA_CONSIDERAR_PARCEIRO_ATIVO),
             )
             rows = cur.fetchall()
             changed = 0
+            barradas = 0
             for r in rows:
-                should_open = _is_within_hours(r["opening_hours"], now)
+                no_horario = _is_within_hours(r["opening_hours"], now)
+                presente = bool(r["presente"])
+                # As duas condições: está no horário E tem gente no painel.
+                should_open = no_horario and presente
+                if no_horario and not presente:
+                    barradas += 1
                 if bool(r["is_open"]) != should_open:
                     cur.execute(
                         "UPDATE restaurant_profiles SET is_open = %s WHERE id = %s",
                         (should_open, r["id"]),
                     )
                     changed += 1
+                    if no_horario and not presente:
+                        # Barulhento DE PROPÓSITO: é a linha que explica uma
+                        # loja "sumida" da vitrine dentro do próprio horário.
+                        logger.warning(
+                            "[HOURS] %s estaria no horario mas o painel nao da sinal "
+                            "ha mais de %d min — mantida FECHADA",
+                            r["restaurant_name"], MINUTOS_SEM_SINAL_PARA_FECHAR)
+                        # Avisa DEPOIS do commit, fora da transação — e só
+                        # quem ainda é parceiro ativo (ver a constante).
+                        if r["ativo_recente"]:
+                            avisar.append((r["fcm_token"], r["restaurant_name"]))
+                        else:
+                            logger.warning(
+                                "[HOURS] %s fechada por falta de sinal, mas sumida ha mais "
+                                "de %d dias — nao vale push, vale contato humano",
+                                r["restaurant_name"], DIAS_PARA_CONSIDERAR_PARCEIRO_ATIVO)
             if changed:
                 conn.commit()
                 logger.info("[HOURS] %d restaurante(s) atualizados por horario", changed)
+            if barradas:
+                logger.info("[HOURS] %d restaurante(s) no horario porem sem painel aberto", barradas)
     except Exception:
         logger.exception("[HOURS] Erro no job de abertura automatica")
         if conn:
@@ -353,6 +422,46 @@ def _apply_opening_hours_job() -> None:
                 conn.close()
             except Exception:
                 pass
+
+    # ─── AVISO AO PARCEIRO ───────────────────────────────────────────────
+    # Fechar a loja sem avisar é trocar um problema por outro: o parceiro
+    # perde venda e acha que a plataforma não dá pedido. O push é a única
+    # coisa que o alcança com o painel fechado — que é, por definição, a
+    # situação em que ele está quando isto dispara.
+    #
+    # Só na VIRADA, nunca repetido: este job roda de poucos em poucos minutos
+    # e a loja barrada continua barrada. Avisar a cada rodada viraria dezenas
+    # de pushes por dia, e parceiro que silencia a notificação não religa.
+    # Loja parada há semanas recebe UM aviso e para por aí.
+    _enviados = 0
+    for _token, _nome in avisar:
+        if not _token:
+            logger.warning("[HOURS] %s fechada por falta de sinal e SEM token de push "
+                           "— nao tem como avisar", _nome)
+            continue
+        try:
+            from .services.notification_service import send_push_notification
+            send_push_notification(
+                _token,
+                "Sua loja saiu do ar 🔴",
+                "Está dentro do seu horário, mas o painel Inksa está fechado. "
+                "Abra o app para voltar a receber pedidos.",
+                {"type": "store_offline"},
+                urgente=True,
+                # 'parceiro' e não outro: canal que o app do Parceiro não
+                # criou faz o Android DESCARTAR a notificação em silêncio.
+                destino='parceiro',
+                # Mesma etiqueta sempre: se houver um aviso velho na barra,
+                # este substitui em vez de empilhar.
+                tag="store_offline",
+            )
+            _enviados += 1
+        except Exception:
+            # Nunca derruba o job: fechar a loja é a parte que importa,
+            # o aviso é o extra.
+            logger.exception("[HOURS] Falha ao avisar %s que a loja fechou", _nome)
+    if _enviados:
+        logger.info("[HOURS] %d parceiro(s) avisados de que a loja saiu do ar", _enviados)
 
 
 def _rifa_cadastros_job() -> None:
@@ -391,9 +500,16 @@ def _close_stale_restaurants_job() -> None:
     """Fecha restaurantes 'abertos' cujo painel parou de dar sinal de vida.
 
     Cobre o caso do restaurante que perde o token (sessão expira) ou fecha o
-    app sem clicar em 'Fechar': sem heartbeat ha 45 min, volta para Fechado
+    app sem clicar em 'Fechar': sem heartbeat recente, volta para Fechado
     para o cliente nao fazer pedido em restaurante ausente.
-    Restaurantes com hours_auto ligado sao ignorados (o job de horario cuida).
+
+    Restaurantes com hours_auto ligado continuam fora daqui porque o job de
+    horario cuida deles — e desde 02/12/2026 ele cuida DE VERDADE: passou a
+    exigir o mesmo heartbeat antes de abrir. Antes disso esta frase era falsa
+    e a loja de hours_auto nao era conferida por ninguem.
+
+    Os dois jobs usam MINUTOS_SEM_SINAL_PARA_FECHAR, a mesma constante, pra
+    nao divergirem.
     """
     from .utils.helpers import get_db_connection
     conn = None
@@ -408,7 +524,9 @@ def _close_stale_restaurants_job() -> None:
                    SET is_open = false
                    WHERE is_open = true
                      AND COALESCE(hours_auto, false) = false
-                     AND (last_heartbeat IS NULL OR last_heartbeat < NOW() - INTERVAL '45 minutes')"""
+                     AND (last_heartbeat IS NULL
+                          OR last_heartbeat < NOW() - make_interval(mins => %s))""",
+                (MINUTOS_SEM_SINAL_PARA_FECHAR,),
             )
             closed = cur.rowcount
             conn.commit()
