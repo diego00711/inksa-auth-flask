@@ -546,25 +546,28 @@ def handle_orders():
                 new_order.pop('pickup_code', None)
                 new_order.pop('delivery_code', None)
 
-                # FCM: notifica restaurante sobre novo pedido
-                try:
-                    with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as _ncur:
-                        rest_token = _get_fcm_token(_ncur, 'restaurant_profiles', new_order['restaurant_id'])
-                    _notify(rest_token, "Novo pedido recebido!", "Voce tem um novo pedido para confirmar",
-                            # `type` NÃO é enfeite: o service worker do web usa
-                            # ele pra decidir requireInteraction, que é o que
-                            # faz o aviso FICAR na tela em vez de sumir em
-                            # segundos. O worker esperava 'new_order' e o
-                            # backend nunca mandava type nenhum — então a
-                            # notificação do pedido novo se apagava sozinha,
-                            # justamente a que precisa insistir.
-                            {"order_id": new_order['id'], "type": "new_order"},
-                            # ⚠️ 'parceiro', NUNCA o canal do entregador: o APK
-                            # do Parceiro não cria o inksa_urgente_v2, e o
-                            # Android descarta notificação de canal inexistente.
-                            urgente=True, destino='parceiro')
-                except Exception as _e:
-                    logger.warning(f"FCM pedido criado: {_e}")
+                # NÃO AVISA A LOJA AQUI — DE PROPÓSITO (03/12/2026).
+                #
+                # Aqui existia um `_notify` "Novo pedido recebido!". Ele
+                # acordava o parceiro sobre um pedido que o painel dele NÃO
+                # MOSTRA: esta rota grava `status='awaiting_payment'` e o GET
+                # deste mesmo arquivo filtra "Restaurante NÃO vê pedidos
+                # aguardando pagamento". O parceiro recebia o som e não tinha
+                # onde procurar.
+                #
+                # Quem avisa de verdade é `_avisar_loja_pedido_pago`, em
+                # payment.py, nos dois caminhos que existem de fato:
+                #   dinheiro      -> o pedido nasce 'pending' e avisa na hora;
+                #   cartão/PIX    -> avisa quando o pagamento é aprovado.
+                # Avisar antes da aprovação faria a cozinha começar um pedido
+                # que pode nunca ser pago.
+                #
+                # ⚠️ E esta rota é CÓDIGO MORTO: nenhum dos quatro apps chama
+                # POST /api/orders. `createOrder` está escrito em
+                # inksa-clientes e inksa-restaurantes e não é invocado em
+                # lugar nenhum — o pedido do app passa todo por payment.py.
+                # Não removi a rota porque isso exige conferir APK antigo
+                # ainda instalado; o que saiu foi só a notificação que mentia.
 
                 logger.info(f"✅ Pedido {new_order['id']} criado com sucesso! Aguardando pagamento...")
                 return jsonify(new_order), 201
