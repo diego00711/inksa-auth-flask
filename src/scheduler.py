@@ -21,6 +21,28 @@ _PAYOUT_LOCK_KEY = 7_777_777_777
 
 _scheduler: BackgroundScheduler | None = None
 
+# Quanto tempo sem heartbeat até considerarmos que NÃO TEM NINGUÉM na loja.
+# Uma constante só, usada pelos DOIS jobs que dependem disso (_apply_opening_
+# hours_job e _close_stale_restaurants_job) — se cada um tiver o seu número,
+# eles divergem e a loja fica num estado que nenhum dos dois explica.
+# O painel do parceiro pinga a cada 4 min enquanto estiver aberto, então 45 min
+# são 11 pings perdidos: folga de sobra pra queda de internet ou recarregar a
+# página. ⚠️ No app Android com a tela apagada o timer do webview estrangula e
+# o ping pode parar — por isso a folga é larga e não apertada.
+MINUTOS_SEM_SINAL_PARA_FECHAR = 45
+
+# Quanto tempo um pedido pode ficar em 'awaiting_payment' antes do sistema ir
+# atrás do desfecho dele no gateway.
+MINUTOS_PARA_EXPIRAR_PAGAMENTO = 30
+
+# Quem some por mais tempo que isto não é um parceiro distraído, é um parceiro
+# que PAROU. A diferença importa porque ele continua sendo fechado pelo sistema,
+# mas NÃO leva push: "sua loja saiu do ar" para quem largou a plataforma há dois
+# meses é mensagem automática sem sentido, e queima o canal pro dia em que
+# alguém de verdade precisar falar com ele. Esse caso é telefonema, não push.
+DIAS_PARA_CONSIDERAR_PARCEIRO_ATIVO = 7
+
+
 
 # ---------------------------------------------------------------------------
 # Scheduled job
@@ -101,35 +123,56 @@ def _expire_pending_payments_job() -> None:
       • resto / sem cobrança -> cancela por timeout, como antes
 
     O cancelamento em bloco saiu porque cada pedido agora tem desfecho próprio.
+
+    ⚠️ FALA COM O BANCO PELA CONEXÃO DIRETA, como todos os outros jobs deste
+    arquivo. Até 02/12/2026 este era o ÚNICO que montava o próprio cliente
+    PostgREST a partir de variáveis de ambiente — caminho que mais ninguém
+    exercita. Se a chave estiver sem permissão (ja aconteceu neste projeto, em
+    10/07/2026), o SELECT volta VAZIO em silêncio e o job parece saudável
+    enquanto não faz nada. Para código que decide dinheiro, caminho não
+    comprovado é risco sem contrapartida: aqui não tem nada que o PostgREST
+    fizesse melhor que o SQL.
     """
-    import os
-    from datetime import datetime, timedelta, timezone
+    from .utils.helpers import get_db_connection
 
     # Esta linha é o recibo de que o job RODOU. Até 02/12/2026 não dava pra
     # saber: 'payment_timeout' nunca apareceu uma vez no banco, e não havia
     # como distinguir "nunca teve pedido parado" de "o job nunca rodou".
     logger.info("[SCHEDULER] Expiração/reconciliação de pagamentos: iniciando")
     aprovados = cancelados = esperando = 0
+    conn = None
     try:
-        from supabase import create_client as _create_client
-        _url = os.environ.get("SUPABASE_URL")
-        _key = os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or os.environ.get("SUPABASE_SERVICE_KEY")
-        if not _url or not _key:
-            logger.error("[SCHEDULER] Supabase não configurado — job de expiração abortado")
+        conn = get_db_connection()
+        if not conn:
+            logger.error("[SCHEDULER] Sem conexao ao banco — reconciliacao abortada")
             return
-        _sb = _create_client(_url, _key)
-        threshold = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
-        parados = _sb.table("orders").select("*").eq(
-            "status", "awaiting_payment").lt("created_at", threshold).execute()
-        if not parados.data:
+        import psycopg2.extras
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            # ⚠️ NOW() do Postgres, não o relógio do Python: o corte é do mesmo
+            # lado em que o dado mora, sem conversão de fuso nem serialização
+            # de data no meio.
+            cur.execute(
+                """SELECT * FROM orders
+                    WHERE status = 'awaiting_payment'
+                      AND created_at < NOW() - make_interval(mins => %s)""",
+                (MINUTOS_PARA_EXPIRAR_PAGAMENTO,),
+            )
+            parados = [dict(r) for r in cur.fetchall()]
+        # Fecha a transação de LEITURA antes do laço. O laço conversa com o
+        # Asaas por HTTP, e cada pergunta pode levar segundos: segurar uma
+        # transação aberta durante isso é "idle in transaction" e prende
+        # conexão do pool à toa. Os cancelamentos abrem a sua depois.
+        conn.commit()
+        if not parados:
             logger.info("[SCHEDULER] Nenhum pedido parado para resolver")
             return
+        logger.info("[SCHEDULER] %d pedido(s) parado(s) para resolver", len(parados))
 
         from .utils import asaas
         from .routes.payment import (aprovar_pedido_asaas, ASAAS_STATUS_PAGOS,
                                      ASAAS_STATUS_INDEFINIDOS)
 
-        for pedido in parados.data:
+        for pedido in parados:
             pid = pedido.get("id")
             numero = pedido.get("numero")
             txid = pedido.get("id_transacao_mp")
@@ -192,19 +235,43 @@ def _expire_pending_payments_job() -> None:
                     numero, status_asaas)
                 continue
 
-            _sb.table("orders").update({
-                "status": "cancelled",
-                "cancellation_reason": "payment_timeout",
-            }).eq("id", pid).eq("status", "awaiting_payment").execute()
-            cancelados += 1
-            logger.info("[SCHEDULER] Pedido #%s cancelado por timeout (Asaas: %s)",
-                        numero, status_asaas or "não consultado")
+            # O `AND status = 'awaiting_payment'` é trava, não enfeite: entre a
+            # leitura lá em cima e esta linha o cliente pode ter pago ou
+            # cancelado. Se mudou, este UPDATE não pega nada — que é o certo.
+            with conn.cursor() as _ccur:
+                _ccur.execute(
+                    """UPDATE orders
+                          SET status = 'cancelled',
+                              cancellation_reason = 'payment_timeout'
+                        WHERE id = %s AND status = 'awaiting_payment'""",
+                    (str(pid),),
+                )
+                _pegou = _ccur.rowcount
+            conn.commit()
+            if _pegou:
+                cancelados += 1
+                logger.info("[SCHEDULER] Pedido #%s cancelado por timeout (Asaas: %s)",
+                            numero, status_asaas or "não consultado")
+            else:
+                logger.info("[SCHEDULER] Pedido #%s mudou de estado no meio — nao cancelado",
+                            numero)
 
         logger.info(
             "[SCHEDULER] Pagamentos resolvidos: %d aprovado(s), %d cancelado(s), %d aguardando",
             aprovados, cancelados, esperando)
     except Exception:
         logger.exception("[SCHEDULER] Erro no job de expiração de pagamentos")
+        if conn:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
 def _carrinho_abandonado_job() -> None:
@@ -304,24 +371,6 @@ def _is_within_hours(opening_hours, now) -> bool:
         return _janela(_parse(slot.get("open2")), _parse(slot.get("close2")),
                        so_madrugada)
     return _check(today) or _check(prev, so_madrugada=True)
-
-
-# Quanto tempo sem heartbeat até considerarmos que NÃO TEM NINGUÉM na loja.
-# Uma constante só, usada pelos DOIS jobs que dependem disso (_apply_opening_
-# hours_job e _close_stale_restaurants_job) — se cada um tiver o seu número,
-# eles divergem e a loja fica num estado que nenhum dos dois explica.
-# O painel do parceiro pinga a cada 4 min enquanto estiver aberto, então 45 min
-# são 11 pings perdidos: folga de sobra pra queda de internet ou recarregar a
-# página. ⚠️ No app Android com a tela apagada o timer do webview estrangula e
-# o ping pode parar — por isso a folga é larga e não apertada.
-MINUTOS_SEM_SINAL_PARA_FECHAR = 45
-
-# Quem some por mais tempo que isto não é um parceiro distraído, é um parceiro
-# que PAROU. A diferença importa porque ele continua sendo fechado pelo sistema,
-# mas NÃO leva push: "sua loja saiu do ar" para quem largou a plataforma há dois
-# meses é mensagem automática sem sentido, e queima o canal pro dia em que
-# alguém de verdade precisar falar com ele. Esse caso é telefonema, não push.
-DIAS_PARA_CONSIDERAR_PARCEIRO_ATIVO = 7
 
 
 def _apply_opening_hours_job() -> None:
