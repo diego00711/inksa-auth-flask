@@ -472,15 +472,20 @@ def _insert_payout(conn, partner_type, partner_id, period_start, period_end,
 def _log_to_admin_logs(created: list, cycles: list):
     """Best-effort: write summary to admin_logs via Supabase."""
     try:
-        from ..utils.helpers import supabase
-        if not supabase or not created:
+        # ⚠️ `supabase_admin`, não `supabase` (03/12/2026): `admin_logs` tem RLS
+        # com zero políticas, só service_role escreve, e o cliente compartilhado
+        # perde o service_role no primeiro `sign_in_with_password` da vida do
+        # processo. Mesma causa que matou a trilha do login do admin.
+        from ..utils.helpers import supabase_admin, supabase
+        _db = supabase_admin or supabase
+        if not _db or not created:
             return
         details = (
             f"Payouts automáticos gerados: {len(created)} | "
             f"Ciclos: {', '.join(cycles)} | "
             f"IDs: {', '.join(p['payout_id'] for p in created[:10])}"
         )
-        supabase.table("admin_logs").insert({
+        _db.table("admin_logs").insert({
             "admin": "scheduler",
             "action": "AutomaticPayouts",
             "details": details[:16384],

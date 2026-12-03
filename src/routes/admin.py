@@ -430,6 +430,9 @@ def admin_login():
     if not email or not password:
         return jsonify({"status": "error", "message": "Email e senha são obrigatórios"}), 400
 
+    # ⚠️ Declarado ANTES do try por causa do `finally` lá embaixo: se o
+    # sign_in_with_password levantar, o finally roda e `conn` precisa existir.
+    conn = None
     try:
         response = supabase.auth.sign_in_with_password({"email": email, "password": password})
         user = response.user
@@ -470,6 +473,21 @@ def admin_login():
     except Exception as e:
         logger.exception("Erro no admin_login")
         return jsonify({"status": "error", "message": f"Erro inesperado: {str(e)}"}), 500
+    finally:
+        # DEVOLVE A CONEXÃO AO POOL (03/12/2026).
+        #
+        # Esta era a ÚNICA das 50 rotas de admin.py sem `conn.close()`. O
+        # `with conn:` acima cuida da TRANSAÇÃO e não devolve nada — quem
+        # chama `putconn` é só `_PooledConn.close()`. Resultado: cada login de
+        # admin queimava uma vaga pra sempre.
+        #
+        # Com DB_POOL_MAXCONN=20, depois de ~20 logins desde o último restart
+        # o pool fica cheio em definitivo: TODA requisição da plataforma passa
+        # a esperar DB_POOL_WAIT_SECONDS por uma vaga que não volta e depois
+        # abre conexão direta — cerca de 2s a mais em tudo, não só no admin.
+        # Mesma classe de bug que derrubou a API em 06/09/2026.
+        if conn:
+            conn.close()
 
 
 # A renovação de sessão vive em POST /api/auth/refresh (auth.py), que é o login

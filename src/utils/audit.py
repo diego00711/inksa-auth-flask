@@ -66,13 +66,28 @@ def log_admin_action(admin: str, action: str, details: str, request: Optional[Re
         None - This function never raises exceptions to avoid disrupting main flow
     """
     try:
-        # Import here to avoid circular dependency
-        from .helpers import supabase
-        
-        if not supabase:
+        # Import here to avoid circular dependency.
+        #
+        # ⚠️ `supabase_admin`, NUNCA `supabase` (03/12/2026). O cliente
+        # compartilhado é contaminado por `auth.sign_in_with_password`: o
+        # supabase-py troca o header Authorization do cliente INTEIRO, que
+        # deixa de ser service_role e vira authenticated. E `admin_logs` tem
+        # RLS ligada com ZERO políticas, ou seja, só service_role escreve.
+        #
+        # Como o login do admin é exatamente quem chama isto logo depois de
+        # fazer o sign_in, a trilha de auditoria estava morta: 5 linhas no
+        # total na tabela, NENHUMA com action='Login', nada desde 25/09/2026.
+        # O `except` lá embaixo engolia o 401 e ninguém via.
+        #
+        # Mesma regra que já valia pro Storage e nunca foi terminada nas
+        # chamadas de TABELA.
+        from .helpers import supabase_admin, supabase
+        _db = supabase_admin or supabase
+
+        if not _db:
             logger.warning("Audit logging skipped: Supabase client not available")
             return
-            
+
         # Validate inputs
         if not admin or not admin.strip():
             logger.warning("Audit logging skipped: Empty admin identifier")
@@ -124,7 +139,7 @@ def log_admin_action(admin: str, action: str, details: str, request: Optional[Re
             client_type = supabase_client_type or "unknown"
             logger.info(f"[AUDIT] Using Supabase client: {client_type}")
         
-        result = supabase.table("admin_logs").insert(log_entry).execute()
+        result = _db.table("admin_logs").insert(log_entry).execute()
         
         # Debug logging after insert
         if AUDIT_DEBUG:

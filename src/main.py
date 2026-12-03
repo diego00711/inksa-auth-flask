@@ -83,7 +83,7 @@ try:
     from src.routes.delivery_orders import delivery_orders_bp
     from src.routes.delivery_stats_earnings import delivery_stats_earnings_bp
     from src.routes.banners import banners_bp
-    from src.utils.helpers import supabase
+    from src.utils.helpers import supabase, supabase_admin
     # >>> importa também o blueprint “admin” de gamificação
     from src.routes.gamification_routes import gamification_bp, admin_gamification_bp
     from src.routes.challenges_routes import challenges_bp
@@ -460,6 +460,14 @@ def api_healthz():
 
 @app.route('/api/debug/routes')
 def debug_routes():
+    # FECHADO PARA ADMIN (03/12/2026). Era público: 38 KB com o mapa das 313
+    # rotas da plataforma, as de admin incluídas. Mapa de rotas não é segredo
+    # em si, mas entregar o índice inteiro a quem não entrou é dar a planta da
+    # casa de graça — e esta rota existe só pra depurar.
+    from src.utils.helpers import get_user_id_from_token
+    _, user_type, error = get_user_id_from_token(request.headers.get("Authorization"))
+    if error or user_type != "admin":
+        return jsonify({"error": "Acesso negado"}), 403
     rules = []
     for rule in app.url_map.iter_rules():
         methods = sorted(m for m in rule.methods if m not in ('HEAD',))
@@ -470,10 +478,18 @@ def debug_routes():
 def health_check():
     # Executa uma consulta real: valida a conexão de verdade e conta como
     # atividade no Supabase, evitando a pausa automática do plano gratuito.
+    #
+    # ⚠️ A SONDA USA `supabase_admin` (03/12/2026). Com o cliente compartilhado
+    # isto dizia `database: "error"` / `status: "degraded"` o TEMPO TODO, com o
+    # banco perfeito: `auth.sign_in_with_password` troca o Authorization do
+    # cliente inteiro, ele perde o service_role, e aí o SELECT em `orders`
+    # bate na RLS e é negado. Sinal de saúde permanentemente errado é pior que
+    # nenhum — quando houver apagão de verdade, ninguém vai notar a diferença.
+    _db_probe = supabase_admin or supabase
     db_status = "disconnected"
-    if supabase:
+    if _db_probe:
         try:
-            supabase.table("orders").select("id").limit(1).execute()
+            _db_probe.table("orders").select("id").limit(1).execute()
             db_status = "connected"
         except Exception as exc:
             logger.warning(f"Health check: consulta ao banco falhou: {exc}")
