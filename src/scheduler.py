@@ -453,7 +453,7 @@ def _apply_opening_hours_job() -> None:
             cur.execute(
                 """SELECT id, restaurant_name, is_open, opening_hours, fcm_token,
                           (last_heartbeat IS NOT NULL
-                           AND last_heartbeat > NOW() - make_interval(mins => %s)) AS presente,
+                           AND last_heartbeat > NOW() - make_interval(mins => %s)) AS presente
                      FROM restaurant_profiles
                     WHERE hours_auto = true""",
                 (MINUTOS_SEM_SINAL_PARA_FECHAR,),
