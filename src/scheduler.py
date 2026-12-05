@@ -392,19 +392,147 @@ def _is_within_hours(opening_hours, now) -> bool:
 # ⚠️ Vive em MEMÓRIA do processo: reinício do Render zera e o parceiro pode
 # levar um segundo aviso no mesmo dia. É o pior caso, e é barato. Tabela só
 # pra isso não se paga — e platform_settings tem a armadilha das duas listas.
-_avisos_de_loja_fechada: dict = {}
+# 🔑 05/12/2026 — o teto saiu da memória e virou o UNIQUE de
+# `partner_push_log`. Dois motivos:
+#
+# 1. O dicionário zerava a cada deploy. Três deploys no mesmo dia = três
+#    pushes iguais pro mesmo parceiro, e o comentário acima tratava isso como
+#    "pior caso barato". Não é: push repetido é como se desinstala um app.
+# 2. Não havia registro NENHUM de aviso ao parceiro em lugar nenhum. O
+#    `push_campaign_log` só guarda rifa/cart/coupon (e a FK dele aponta pra
+#    client_profiles, então não cabe restaurante). Quando a Me Mimei passou a
+#    sexta inteira fechada dentro do horário dela, não deu pra responder a
+#    pergunta mais simples: "o aviso chegou a sair?".
+MINUTOS_PRE_AVISO_DE_ABERTURA = 20
 
 
-def _ja_avisou_hoje(restaurant_id, agora) -> bool:
-    return _avisos_de_loja_fechada.get(str(restaurant_id)) == agora.date()
+def _reserva_aviso(restaurant_id, agora, tipo, motivo=None, janela="") -> str:
+    """Reserva o direito de mandar UM aviso. Devolve o id do registro, ou None.
+
+    O teto é o índice único (restaurant_id, tipo, dia, janela): quem consegue
+    inserir, manda. É atômico, sobrevive a reinício e fica medível depois.
+
+    `janela` entra na chave porque loja de turno partido abre duas vezes no
+    mesmo dia — a Burguer recanto abre 11:00 e 18:29. Teto só por dia mataria
+    justamente o pré-aviso do jantar.
+
+    Reserva ANTES de enviar, de propósito: se o envio falhar, o aviso não é
+    reinsistido a cada rodada — que é o que o teto existe pra impedir.
+
+    Fail-closed: sem banco, não dispara. Melhor um aviso a menos do que uma
+    enxurrada sem livro-razão.
+    """
+    from .utils.helpers import get_db_connection
+    conn = None
+    try:
+        conn = get_db_connection()
+        if not conn:
+            logger.error("[AVISO] Sem conexao — aviso de %s nao reservado", restaurant_id)
+            return None
+        with conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO partner_push_log
+                       (restaurant_id, tipo, motivo, janela, dia)
+                   VALUES (%s, %s, %s, %s, %s)
+                   ON CONFLICT (restaurant_id, tipo, dia, janela) DO NOTHING
+                   RETURNING id""",
+                (str(restaurant_id), tipo, motivo, janela, agora.date()),
+            )
+            linha = cur.fetchone()
+        conn.commit()
+        return str(linha[0]) if linha else None
+    except Exception:
+        logger.exception("[AVISO] Falha ao reservar aviso de %s", restaurant_id)
+        return None
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
 
-def _marca_aviso(restaurant_id, agora) -> None:
-    _avisos_de_loja_fechada[str(restaurant_id)] = agora.date()
-    # Poda: sem isto o dict cresce pra sempre num processo que fica semanas
-    # de pé. Com ~20 lojas nunca chega perto, mas a rede existe.
-    if len(_avisos_de_loja_fechada) > 500:
-        _avisos_de_loja_fechada.clear()
+def _marca_entregue(log_id) -> None:
+    """Confirma no livro-razão que o FCM aceitou o push."""
+    if not log_id:
+        return
+    from .utils.helpers import get_db_connection
+    conn = None
+    try:
+        conn = get_db_connection()
+        if not conn:
+            return
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE partner_push_log SET entregue = true WHERE id = %s",
+                (log_id,),
+            )
+        conn.commit()
+    except Exception:
+        logger.exception("[AVISO] Falha ao marcar entrega de %s", log_id)
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+def _proxima_abertura_hoje(opening_hours, now):
+    """(minutos até a próxima abertura de hoje, "HH:MM"), ou (None, None).
+
+    Olha as DUAS janelas do dia (`open` e `open2`). Só enxerga para frente:
+    passado não interessa, e dia desabilitado nunca abre.
+    """
+    if not isinstance(opening_hours, dict):
+        return (None, None)
+    slot = opening_hours.get(_WEEKDAY_KEYS[now.weekday()])
+    if not isinstance(slot, dict) or not slot.get("enabled"):
+        return (None, None)
+    agora_min = now.hour * 60 + now.minute
+    melhor = None
+    for chave in ("open", "open2"):
+        hhmm = slot.get(chave)
+        if not hhmm:
+            continue
+        try:
+            h, m = str(hhmm).split(":")
+            abre = int(h) * 60 + int(m)
+        except Exception:
+            continue
+        falta = abre - agora_min
+        if falta > 0 and (melhor is None or falta < melhor[0]):
+            melhor = (falta, str(hhmm))
+    return melhor if melhor else (None, None)
+
+
+def _janela_atual(opening_hours, now) -> str:
+    """"HH:MM" da abertura do turno em que estamos AGORA, ou "" se fora dele.
+
+    Serve de chave do teto diário de avisos: identifica o turno, não o dia.
+    Só olha janelas que começam e terminam no mesmo dia — para uma que cruza
+    a meia-noite devolve o `open` dela, que é o que identifica o turno.
+    """
+    if not isinstance(opening_hours, dict):
+        return ""
+    slot = opening_hours.get(_WEEKDAY_KEYS[now.weekday()])
+    if not isinstance(slot, dict) or not slot.get("enabled"):
+        return ""
+    agora_min = now.hour * 60 + now.minute
+    for chave_o, chave_c in (("open", "close"), ("open2", "close2")):
+        o, c = slot.get(chave_o), slot.get(chave_c)
+        if not o or not c:
+            continue
+        try:
+            oh, om = str(o).split(":")
+            ch, cm = str(c).split(":")
+            abre, fecha = int(oh) * 60 + int(om), int(ch) * 60 + int(cm)
+        except Exception:
+            continue
+        dentro = (abre <= agora_min < fecha) if fecha > abre else (agora_min >= abre)
+        if dentro:
+            return str(o)
+    return ""
 
 
 def _apply_opening_hours_job() -> None:
@@ -443,6 +571,7 @@ def _apply_opening_hours_job() -> None:
 
     from .utils.helpers import get_db_connection
     conn = None
+    pre_avisos = []
     try:
         conn = get_db_connection()
         if not conn:
@@ -451,11 +580,16 @@ def _apply_opening_hours_job() -> None:
         import psycopg2.extras
         with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
             cur.execute(
-                """SELECT id, restaurant_name, is_open, opening_hours, fcm_token,
-                          (last_heartbeat IS NOT NULL
-                           AND last_heartbeat > NOW() - make_interval(mins => %s)) AS presente
-                     FROM restaurant_profiles
-                    WHERE hours_auto = true""",
+                """SELECT rp.id, rp.restaurant_name, rp.is_open, rp.opening_hours,
+                          NULLIF(TRIM(rp.fcm_token),'') AS fcm_token,
+                          (rp.last_heartbeat IS NOT NULL
+                           AND rp.last_heartbeat > NOW() - make_interval(mins => %s)) AS presente,
+                          (rp.latitude IS NOT NULL AND rp.longitude IS NOT NULL
+                           AND EXISTS (SELECT 1 FROM menu_items mi
+                                        WHERE mi.restaurant_id = rp.id
+                                          AND COALESCE(mi.is_available, TRUE))) AS ficaria_visivel
+                     FROM restaurant_profiles rp
+                    WHERE rp.hours_auto = true""",
                 (MINUTOS_SEM_SINAL_PARA_FECHAR,),
             )
             rows = cur.fetchall()
@@ -487,6 +621,28 @@ def _apply_opening_hours_job() -> None:
                 else:
                     should_open = presente    # ABRIR exige painel vivo
 
+                # ── PRÉ-AVISO DE ABERTURA (05/12/2026) ──────────────────────
+                # O aviso que já existia (_avisar_lojas_fora_do_ar_job) só fala
+                # com quem está DENTRO do horário — ou seja, só depois que a
+                # loja já está invisível, com a cozinha no fogo. Para um
+                # problema de ABERTURA o momento útil é antes.
+                #
+                # O caso que pagou por isto: sexta 05/12, Burguer recanto abre
+                # 18:29 no automático, painel 825 min sem sinal. Ela não abriu,
+                # e o único cliente que o Inksa tinha pedia dela entre 19h e
+                # 20h30 — tinha feito 4 pedidos em dois dias.
+                #
+                # ⚠️ Só avisa quem o aviso RESOLVE: loja que ficaria visível se
+                # o painel abrisse. Mandar "abre o painel" pra quem está sem
+                # cardápio ou sem coordenada é promessa que não se cumpre, e
+                # ensina o parceiro a ignorar o próximo aviso.
+                if (not no_horario and not ja_aberta and not presente
+                        and r["ficaria_visivel"] and r["fcm_token"]):
+                    falta, hhmm = _proxima_abertura_hoje(r["opening_hours"], now)
+                    if falta is not None and falta <= MINUTOS_PRE_AVISO_DE_ABERTURA:
+                        pre_avisos.append(
+                            (r["id"], r["fcm_token"], r["restaurant_name"], hhmm))
+
                 if no_horario and not ja_aberta and not presente:
                     barradas += 1
                     # O AVISO ao parceiro nao mora mais aqui: virou job proprio
@@ -515,12 +671,41 @@ def _apply_opening_hours_job() -> None:
                 conn.rollback()
             except Exception:
                 pass
+        pre_avisos = []
     finally:
         if conn:
             try:
                 conn.close()
             except Exception:
                 pass
+
+    # Envia FORA do bloco do banco: push é rede, e segurar a conexão do pool
+    # enquanto se fala com o FCM é o tipo de coisa que derruba o motor.
+    if not pre_avisos:
+        return
+    from .services.notification_service import send_push_notification
+    for _rid, _token, _nome, _hhmm in pre_avisos:
+        log_id = _reserva_aviso(_rid, now, "store_preopen",
+                                motivo="pre_abertura", janela=_hhmm)
+        if not log_id:
+            continue                      # já avisado nesta janela hoje
+        try:
+            ok = send_push_notification(
+                _token,
+                f"Sua loja abre às {_hhmm} ⏰",
+                "O painel Inksa está fechado. Abra agora para a loja entrar no "
+                "ar na hora — no automático ela só aparece com o painel aberto.",
+                {"type": "store_preopen", "abre": _hhmm},
+                urgente=True,
+                destino="parceiro",
+                tag="store_preopen",
+            )
+            if ok:
+                _marca_entregue(log_id)
+            logger.info("[PRE-ABERTURA] %s avisada (abre %s) enviado=%s",
+                        _nome, _hhmm, ok)
+        except Exception:
+            logger.exception("[PRE-ABERTURA] Falha ao avisar %s", _nome)
 
 
 def _avisar_lojas_fora_do_ar_job() -> None:
@@ -544,7 +729,9 @@ def _avisar_lojas_fora_do_ar_job() -> None:
     horário vazio ou desabilitado nunca entra aqui — aparece só no log, pra
     virar telefonema.
 
-    Teto de 1 por loja por dia, no `_ja_avisou_hoje`. Sem ele seriam dezenas.
+    Teto de 1 por loja POR TURNO, no UNIQUE de `partner_push_log`. Sem ele
+    seriam dezenas. Até 05/12/2026 o teto era um dicionário em memória, que
+    zerava a cada deploy e não deixava rastro de nada.
     """
     from datetime import datetime
     try:
@@ -598,15 +785,22 @@ def _avisar_lojas_fora_do_ar_job() -> None:
             for r in cur.fetchall():
                 if not r["motivo"]:
                     continue                      # está aparecendo: nada a dizer
-                if _ja_avisou_hoje(r["id"], now):
-                    continue
+                # O teto diário não é mais checado aqui: quem decide é o
+                # INSERT em partner_push_log, logo antes do envio. Checar
+                # antes e marcar depois abria janela pra dois workers mandarem
+                # o mesmo aviso.
                 if not _is_within_hours(r["opening_hours"], now):
                     sem_horario.append(r["restaurant_name"])
                     continue
                 if not r["token"]:
                     sem_token.append(r["restaurant_name"])
                     continue
-                alvos.append((r["id"], r["token"], r["restaurant_name"], r["motivo"]))
+                # A janela do turno ATUAL entra na chave do teto: loja de turno
+                # partido (a Burguer recanto abre 11:00 e 18:29) tem direito a
+                # um aviso no almoço e outro no jantar. Teto só por dia gastava
+                # a cota no almoço e calava justamente no jantar.
+                alvos.append((r["id"], r["token"], r["restaurant_name"],
+                              r["motivo"], _janela_atual(r["opening_hours"], now)))
     except Exception:
         logger.exception("[FORA DO AR] Erro ao levantar lojas invisiveis")
     finally:
@@ -624,10 +818,16 @@ def _avisar_lojas_fora_do_ar_job() -> None:
 
     from .services.notification_service import send_push_notification
     enviados = 0
-    for _rid, _token, _nome, _motivo in alvos:
+    for _rid, _token, _nome, _motivo, _janela in alvos:
         titulo, corpo = TEXTOS[_motivo]
+        # Reserva ANTES de enviar. Se falhar o envio, não se reinsiste a cada
+        # rodada — que é o que o teto existe pra impedir.
+        log_id = _reserva_aviso(_rid, now, "store_offline",
+                                motivo=_motivo, janela=_janela)
+        if not log_id:
+            continue
         try:
-            send_push_notification(
+            ok = send_push_notification(
                 _token, titulo, corpo, {"type": "store_offline", "motivo": _motivo},
                 urgente=True,
                 # 'parceiro': canal que o app de destino nao criou faz o
@@ -635,14 +835,12 @@ def _avisar_lojas_fora_do_ar_job() -> None:
                 destino='parceiro',
                 tag="store_offline",
             )
+            if ok:
+                _marca_entregue(log_id)
             enviados += 1
-            logger.info("[FORA DO AR] avisada %s (%s)", _nome, _motivo)
+            logger.info("[FORA DO AR] avisada %s (%s) enviado=%s", _nome, _motivo, ok)
         except Exception:
             logger.exception("[FORA DO AR] Falha ao avisar %s", _nome)
-        finally:
-            # Marca mesmo se falhou: reinsistir a cada rodada e o que o teto
-            # existe pra impedir.
-            _marca_aviso(_rid, now)
     logger.info("[FORA DO AR] %d parceiro(s) avisados", enviados)
 
 
