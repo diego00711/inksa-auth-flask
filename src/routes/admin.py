@@ -204,6 +204,13 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_
     #
     # Ao mexer aqui, conferir contra o STATUS_DISPLAY_MAP: quem inventar
     # status novo e esquecer desta lista some do painel sem avisar ninguém.
+    #
+    # `archived_at IS NULL`: arquivar é a única forma de tirar um pedido da
+    # vista (nunca mexer no status — ver o comentário em archive_order). Sem
+    # este filtro o cartão "Pedidos cancelados" contava o que já tinha sido
+    # arquivado, então o Diego arquivava e o número não se movia. Foi
+    # exatamente o que aconteceu com o #1030 e o #1031 em 02/12/2026: os dois
+    # arquivados, o painel teimando em dizer 3.
     row = _fetchrow(conn, f"""
         SELECT
           SUM(CASE WHEN status IN ('pending','accepted','preparing','ready',
@@ -211,6 +218,7 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_
                    THEN 1 ELSE 0 END)::int AS in_progress,
           SUM(CASE WHEN status IN ('cancelled','canceled') THEN 1 ELSE 0 END)::int AS canceled
         FROM {ORDERS_TABLE}
+       WHERE archived_at IS NULL
     """) or {}
     payload["kpis"]["ordersInProgress"] = _safe_int(row.get("in_progress"))
     payload["kpis"]["ordersCanceled"]   = _safe_int(row.get("canceled"))
@@ -284,7 +292,10 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_
     payload["chartData"] = chart_rows
 
     # Recentes
-    params, where = [], []
+    # Arquivado não aparece: o painel é a vista operacional. O financeiro e os
+    # relatórios NÃO passam por aqui — eles filtram por status='delivered' e
+    # contam o pedido arquivado do mesmo jeito, de propósito.
+    params, where = [], ["o.archived_at IS NULL"]
     if date_from:
         where.append("(o.created_at AT TIME ZONE 'America/Sao_Paulo')::date >= %s"); params.append(date_from)
     if date_to:
@@ -319,7 +330,7 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_
     } for r in recent_rows]
 
     # Status
-    status_rows = _fetchall(conn, f"SELECT status, COUNT(*)::int AS c FROM {ORDERS_TABLE} GROUP BY status")
+    status_rows = _fetchall(conn, f"SELECT status, COUNT(*)::int AS c FROM {ORDERS_TABLE} WHERE archived_at IS NULL GROUP BY status")
     payload["ordersStatus"] = {(r.get("status") or "desconhecido"): _safe_int(r.get("c")) for r in status_rows}
 
     # Crescimento clientes
@@ -3524,6 +3535,150 @@ def clientes_agora():
             "com_carrinho": sum(1 for l in linhas if l["itens_carrinho"] > 0),
             "pediram_hoje": sum(1 for l in linhas if l["pedidos_hoje"] > 0),
         }}), 200
+    finally:
+        try: conn.close()
+        except Exception: pass
+
+
+# ---------------------------------------------------------------------------
+# Pedidos finalizados: a lista por trás do cartão "Pedidos cancelados"
+# ---------------------------------------------------------------------------
+# O cartão dizia 3 e parava ali. O Diego ia nos pedidos, arquivava, voltava e
+# o cartão continuava dizendo 3 — por duas razões somadas:
+#
+#   1. o SQL dos KPIs não filtrava `archived_at` (corrigido acima);
+#   2. o `DELETE /orders/<id>` (orders.py) só atende `client` e `restaurant`.
+#      Admin caía no `else: Acesso negado`. Ou seja: o dono da plataforma era
+#      a única pessoa que NÃO conseguia tirar um pedido da vista.
+#
+# ⚠️ Arquivar é flag de VISIBILIDADE. NUNCA escrever status='archived' —
+# ~20 queries de financeiro/repasse filtram status='delivered' e o pedido
+# sumiria do dinheiro junto. É reversível de propósito: desarquivar devolve.
+
+
+@admin_bp.route("/pedidos/finalizados", methods=["GET", "OPTIONS"])
+@admin_required
+def pedidos_finalizados():
+    """Pedidos cancelados e entregados, separados por 'na vista' e 'arquivados'.
+
+    O padrão é só os cancelados, que é o que o cartão do painel conta. Com
+    `?status=delivered` traz os entregues, para a faxina pós-teste.
+    """
+    if request.method == "OPTIONS":
+        return jsonify({}), 204
+
+    pedido = (request.args.get("status") or "cancelled").strip().lower()
+    if pedido == "delivered":
+        estados = ("delivered", "completed")
+    else:
+        estados = ("cancelled", "canceled")
+
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({"status": "error", "message": "Banco indisponível."}), 500
+    try:
+        linhas = _fetchall(conn, f"""
+            SELECT o.id,
+                   o.numero,
+                   o.status,
+                   o.total_amount,
+                   o.payment_method,
+                   o.created_at,
+                   o.archived_at,
+                   rp.restaurant_name AS loja,
+                   NULLIF(TRIM(CONCAT_WS(' ', cp.first_name, cp.last_name)), '') AS cliente
+              FROM {ORDERS_TABLE} o
+              LEFT JOIN restaurant_profiles rp ON o.restaurant_id = rp.id
+              LEFT JOIN client_profiles cp     ON o.client_id = cp.id
+             WHERE o.status = ANY(%s)
+          ORDER BY o.created_at DESC
+             LIMIT 200
+        """, (list(estados),))
+
+        def monta(r):
+            return {
+                "id": str(r["id"]),
+                "numero": r.get("numero"),
+                "status": r.get("status"),
+                "total_amount": _safe_float(r.get("total_amount")),
+                "payment_method": r.get("payment_method") or "—",
+                "loja": r.get("loja") or "—",
+                "cliente": r.get("cliente") or "Cliente",
+                "created_at": r["created_at"].isoformat() if r.get("created_at") else None,
+                "archived_at": r["archived_at"].isoformat() if r.get("archived_at") else None,
+            }
+
+        na_vista = [monta(r) for r in linhas if not r.get("archived_at")]
+        arquivados = [monta(r) for r in linhas if r.get("archived_at")]
+        return jsonify({"status": "success", "data": {
+            "na_vista": na_vista,
+            "arquivados": arquivados,
+            "total": len(linhas),
+        }}), 200
+    finally:
+        try: conn.close()
+        except Exception: pass
+
+
+@admin_bp.route("/pedidos/<uuid:order_id>/arquivar", methods=["POST", "OPTIONS"])
+@admin_required
+def admin_arquivar_pedido(order_id):
+    """Tira (ou devolve) um pedido finalizado da vista do painel.
+
+    Corpo: {"arquivar": true} esconde, {"arquivar": false} devolve.
+
+    Só pedido FINALIZADO. Um pedido em voo não pode sumir do painel — é o
+    único lugar onde alguém olha para ele enquanto o cliente espera.
+    """
+    if request.method == "OPTIONS":
+        return jsonify({}), 204
+
+    corpo = request.get_json(silent=True) or {}
+    arquivar = bool(corpo.get("arquivar", True))
+
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({"status": "error", "message": "Banco indisponível."}), 500
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+            cur.execute(
+                f"SELECT status FROM {ORDERS_TABLE} WHERE id = %s",
+                (str(order_id),),
+            )
+            linha = cur.fetchone()
+            if not linha:
+                return jsonify({"status": "error", "message": "Pedido não encontrado."}), 404
+
+            finalizados = {"delivered", "completed", "cancelled", "canceled",
+                           "delivery_failed", "awaiting_payment"}
+            if linha["status"] not in finalizados:
+                return jsonify({
+                    "status": "error",
+                    "message": "Este pedido ainda está em andamento — só dá para arquivar depois que ele termina.",
+                }), 400
+
+            # status NÃO é tocado: ver o aviso no topo desta seção.
+            cur.execute(f"""
+                UPDATE {ORDERS_TABLE}
+                   SET archived_at = CASE WHEN %s THEN NOW() ELSE NULL END,
+                       updated_at = NOW()
+                 WHERE id = %s
+             RETURNING id, status, numero, archived_at
+            """, (arquivar, str(order_id)))
+            r = cur.fetchone()
+            conn.commit()
+
+        return jsonify({"status": "success", "data": {
+            "id": str(r["id"]),
+            "numero": r.get("numero"),
+            "status": r["status"],
+            "arquivado": r["archived_at"] is not None,
+        }}), 200
+    except Exception as e:
+        try: conn.rollback()
+        except Exception: pass
+        logger.error("Erro em admin_arquivar_pedido: %s", e, exc_info=True)
+        return jsonify({"status": "error", "message": "Erro interno do servidor."}), 500
     finally:
         try: conn.close()
         except Exception: pass
