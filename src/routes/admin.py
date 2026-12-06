@@ -3685,6 +3685,108 @@ def admin_arquivar_pedido(order_id):
 
 
 # ---------------------------------------------------------------------------
+# Pedidos em andamento: a lista por trás do cartão
+# ---------------------------------------------------------------------------
+# O cartão dizia o número e parava ali. Mas "3 pedidos em andamento" tem uma
+# pergunta imediata embaixo, e ela é a única que importa: TEM ALGUM PARADO?
+#
+# Pedido aceito há 4 minutos é a operação funcionando. O MESMO pedido aceito há
+# 50 minutos é um cliente esperando sem ninguém saber. O número sozinho não
+# distingue os dois casos — e era nesse ponto cego que o cliente da primeira
+# venda orgânica levou dois canos antes de alguém perceber.
+#
+# Por isso cada linha traz dois relógios:
+#   - `minutos`           desde que o pedido entrou (o que o cliente sente);
+#   - `minutos_no_status` desde a última mudança     (onde ele empacou).
+#
+# E `travado` compara o segundo relógio com o que é aceitável PARA AQUELE
+# ESTÁGIO: 10 min sem ninguém aceitar é grave, 40 min preparando é normal.
+# Teto único trataria os dois igual e não serviria pra nenhum.
+TETO_POR_STATUS = {
+    "pending": 10,               # ninguém aceitou ainda — o mais urgente
+    "awaiting_payment": 20,      # PIX não caiu
+    "accepted": 20,              # aceitou e não começou
+    "preparing": 45,             # na cozinha
+    "ready": 15,                 # pronto no balcão esperando quem leve
+    "ready_for_pickup": 15,
+    "accepted_by_delivery": 20,  # entregador aceitou e não saiu
+    "delivering": 45,            # na rua
+    "on_the_way": 45,
+}
+EM_VOO = tuple(TETO_POR_STATUS.keys())
+
+
+@admin_bp.route("/pedidos/andamento", methods=["GET", "OPTIONS"])
+@admin_required
+def pedidos_andamento():
+    """Os pedidos em voo, com quanto tempo cada um está parado onde está."""
+    if request.method == "OPTIONS":
+        return jsonify({}), 204
+
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({"status": "error", "message": "Banco indisponível."}), 500
+    try:
+        linhas = _fetchall(conn, f"""
+            SELECT o.id,
+                   o.numero,
+                   o.status,
+                   o.total_amount,
+                   o.payment_method,
+                   o.delivery_type,
+                   o.created_at,
+                   floor(EXTRACT(EPOCH FROM (now() - o.created_at)) / 60)::int AS minutos,
+                   floor(EXTRACT(EPOCH FROM (now() - COALESCE(o.updated_at, o.created_at))) / 60)::int
+                     AS minutos_no_status,
+                   rp.restaurant_name AS loja,
+                   NULLIF(TRIM(CONCAT_WS(' ', cp.first_name, cp.last_name)), '') AS cliente,
+                   NULLIF(TRIM(CONCAT_WS(' ', dp.first_name, dp.last_name)), '') AS entregador
+              FROM {ORDERS_TABLE} o
+              LEFT JOIN restaurant_profiles rp ON o.restaurant_id = rp.id
+              LEFT JOIN client_profiles cp     ON o.client_id = cp.id
+              LEFT JOIN delivery_profiles dp   ON o.delivery_id = dp.id
+             WHERE o.status = ANY(%s)
+               AND o.archived_at IS NULL
+          ORDER BY o.created_at ASC
+             LIMIT 200
+        """, (list(EM_VOO),)) or []
+
+        pedidos = []
+        for r in linhas:
+            status = r.get("status") or ""
+            parado = r.get("minutos_no_status") or 0
+            teto = TETO_POR_STATUS.get(status, 45)
+            pedidos.append({
+                "id": str(r["id"]),
+                "numero": r.get("numero"),
+                "status": status,
+                "total_amount": _safe_float(r.get("total_amount")),
+                "payment_method": r.get("payment_method") or "—",
+                "entrega_propria": (r.get("delivery_type") or "") == "own",
+                "loja": r.get("loja") or "—",
+                "cliente": r.get("cliente") or "Cliente",
+                "entregador": r.get("entregador"),
+                "minutos": r.get("minutos") or 0,
+                "minutos_no_status": parado,
+                "teto": teto,
+                "travado": parado > teto,
+                "created_at": r["created_at"].isoformat() if r.get("created_at") else None,
+            })
+
+        return jsonify({"status": "success", "data": {
+            "pedidos": pedidos,
+            "total": len(pedidos),
+            "travados": sum(1 for p in pedidos if p["travado"]),
+        }}), 200
+    except Exception as e:
+        logger.error("Erro em pedidos_andamento: %s", e, exc_info=True)
+        return jsonify({"status": "error", "message": "Erro interno do servidor."}), 500
+    finally:
+        try: conn.close()
+        except Exception: pass
+
+
+# ---------------------------------------------------------------------------
 # Lojas agora: a lista por trás do cartão "Lojas abertas agora"
 # ---------------------------------------------------------------------------
 # "1 de 17" não diz nada acionável. As perguntas que vêm logo atrás são sempre
