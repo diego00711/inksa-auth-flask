@@ -3685,6 +3685,84 @@ def admin_arquivar_pedido(order_id):
 
 
 # ---------------------------------------------------------------------------
+# Lojas agora: a lista por trás do cartão "Lojas abertas agora"
+# ---------------------------------------------------------------------------
+# "1 de 17" não diz nada acionável. As perguntas que vêm logo atrás são sempre
+# as mesmas e nenhuma tinha resposta no painel:
+#
+#   - quem é a 1?
+#   - as 16 estão fechadas porque é domingo, ou porque esqueceram o botão?
+#   - alguma delas conseguiria vender se abrisse?
+#
+# A última é a que dói: em 06/12/2026, SEIS das seventeen tinham cardápio
+# VAZIO. Abrir não adiantaria nada — o cliente entra e não acha o que pedir.
+# Isso não aparecia em canto nenhum do admin.
+#
+# ⚠️ `hours_auto` manda no botão: com ele ligado, o job de horário SOBRESCREVE
+# o que o parceiro apertou. Saber se a loja é automática ou manual muda
+# completamente a conversa com ela — por isso vai na linha.
+
+
+@admin_bp.route("/lojas/agora", methods=["GET", "OPTIONS"])
+@admin_required
+def lojas_agora():
+    """Quem está aberto, quem está fechado e quem não venderia nem aberto."""
+    if request.method == "OPTIONS":
+        return jsonify({}), 204
+
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({"status": "error", "message": "Banco indisponível."}), 500
+    try:
+        linhas = _fetchall(conn, f"""
+            SELECT rp.id,
+                   rp.restaurant_name AS nome,
+                   rp.is_open,
+                   rp.hours_auto,
+                   rp.delivery_type,
+                   rp.last_heartbeat,
+                   (SELECT COUNT(*) FROM menu_items mi
+                     WHERE mi.restaurant_id = rp.id)::int AS itens,
+                   ROUND(EXTRACT(EPOCH FROM (NOW() - rp.last_heartbeat)) / 3600)::int
+                     AS horas_sem_painel
+              FROM {RESTAURANTS_TABLE} rp
+             WHERE rp.approved IS TRUE AND rp.active IS TRUE
+          ORDER BY rp.is_open DESC NULLS LAST, itens DESC, rp.restaurant_name
+        """) or []
+
+        def monta(r):
+            return {
+                "id": str(r["id"]),
+                "nome": r.get("nome") or "—",
+                "aberta": bool(r.get("is_open")),
+                "automatico": bool(r.get("hours_auto")),
+                "entrega": r.get("delivery_type") or "platform",
+                "itens": _safe_int(r.get("itens")),
+                "horas_sem_painel": (None if r.get("horas_sem_painel") is None
+                                     else _safe_int(r.get("horas_sem_painel"))),
+            }
+
+        lojas = [monta(r) for r in linhas]
+        # Cardápio vazio é a categoria que importa: abrir não resolve.
+        sem_cardapio = [l for l in lojas if l["itens"] == 0]
+        abertas      = [l for l in lojas if l["aberta"] and l["itens"] > 0]
+        fechadas     = [l for l in lojas if not l["aberta"] and l["itens"] > 0]
+
+        return jsonify({"status": "success", "data": {
+            "abertas": abertas,
+            "fechadas": fechadas,
+            "sem_cardapio": sem_cardapio,
+            # O cartão conta is_open sem olhar cardápio — a lista precisa bater
+            # com ele, senão um dia o cartão diz 2 e a tela mostra 1.
+            "total_abertas": sum(1 for l in lojas if l["aberta"]),
+            "total": len(lojas),
+        }}), 200
+    finally:
+        try: conn.close()
+        except Exception: pass
+
+
+# ---------------------------------------------------------------------------
 # Monitor de saúde sob demanda
 # ---------------------------------------------------------------------------
 @admin_bp.route("/monitor", methods=["GET", "OPTIONS"])
