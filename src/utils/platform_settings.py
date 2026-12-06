@@ -215,6 +215,31 @@ _TEXT_DEFAULTS: dict[str, str] = {
     # perdida. O semaforo esta no admin, em Prontidao -> "App do entregador".
     "push_canal_entregador": "",
 
+    # QUEM O PRÉ-ALERTA ACORDA quando um cliente monta carrinho e não há
+    # nenhum entregador online. Três valores:
+    #
+    #   trabalhando : online agora ou sinal nas últimas 3 h
+    #   ativos      : sinal nos últimos 7 dias
+    #   todos       : todo aprovado com aparelho registrado  (PADRÃO)
+    #
+    # Nasceu como `ativos` (7 dias), e o raciocínio estava escrito: aqui não
+    # existe pedido, só um carrinho que pode não virar nada, e *entregador que
+    # silencia a notificação do app NÃO religa*.
+    #
+    # 🔴 O NÚMERO DERRUBOU O RACIOCÍNIO. Em 06/12/2026, com um carrinho real na
+    # tela, a lista de 7 dias tinha DUAS pessoas — e nenhuma das duas abriu o
+    # app. Audiência de dois não é audiência: a trava conservadora garantia o
+    # fracasso em vez de evitar o incômodo. Decisão do Diego: abrir pra todos.
+    #
+    # ⚠️ `todos` também IGNORA o filtro de coordenada, de propósito. Quem não
+    # tem lat/lng é justamente quem não abre o app há tempo — exatamente quem
+    # este aviso quer alcançar. Capacidade e raio continuam valendo pro
+    # DESPACHO; isto aqui é um recado, não uma atribuição de corrida.
+    #
+    # A trava de 20 minutos entre pré-alertas continua de pé e é ela que
+    # impede virar metralhadora.
+    "prealerta_audiencia": "todos",
+
     # REFORCO DA OFERTA DE ENTREGA. Segundos, separados por virgula, contados a
     # partir do "pedido pronto".
     #

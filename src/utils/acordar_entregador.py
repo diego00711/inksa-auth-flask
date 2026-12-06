@@ -92,6 +92,71 @@ def _apto_ativo(apto):
     return hb >= datetime.now(timezone.utc) - timedelta(days=DIAS_DE_ENTREGADOR_ATIVO)
 
 
+def _audiencia_configurada(st):
+    """Valor de `prealerta_audiencia`, com queda pro padrão se vier lixo."""
+    from .push_entregador import AUDIENCIAS
+    escolhida = str((st or {}).get('prealerta_audiencia') or '').strip().lower()
+    return escolhida if escolhida in AUDIENCIAS else 'todos'
+
+
+def _alvos_do_prealerta(st, sinal):
+    """Quem recebe este pré-alerta, conforme `prealerta_audiencia`.
+
+    ⚠️ `todos` NÃO passa por `_aptos()`, e isso é deliberado. `_aptos()` exige
+    coordenada porque responde "quem pode LEVAR esta carga" — pergunta de
+    despacho. Aqui a pergunta é outra: "quem pode ENTRAR no app". Entregador
+    sem lat/lng é quem está há mais tempo sem abrir o app, ou seja, exatamente
+    quem o aviso quer alcançar; filtrá-lo seria excluir o alvo.
+
+    As outras duas audiências continuam saindo de `_aptos()`: ali a pessoa
+    está trabalhando ou trabalhou há pouco, então faz sentido mirar em quem
+    de fato serve pra corrida que está se formando.
+    """
+    import psycopg2.extras
+    from .helpers import get_db_connection
+    from .carga import _aptos
+
+    audiencia = _audiencia_configurada(st)
+
+    if audiencia == 'todos':
+        conn = get_db_connection()
+        if not conn:
+            return []
+        try:
+            with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+                cur.execute("""
+                    SELECT dp.id, dp.fcm_token,
+                           NULLIF(TRIM(CONCAT_WS(' ', dp.first_name, dp.last_name)), '') AS nome
+                      FROM delivery_profiles dp
+                     WHERE COALESCE(dp.approved, false)
+                       AND NULLIF(TRIM(dp.fcm_token), '') IS NOT NULL
+                """)
+                return [dict(r) for r in cur.fetchall()]
+        except Exception:
+            logger.warning("[PREALERTA] nao deu pra listar todos os entregadores",
+                           exc_info=True)
+            return []
+        finally:
+            try: conn.close()
+            except Exception: pass
+
+    aptos = _aptos(sinal["peso_kg"], sinal["lat"], sinal["lng"], st,
+                   distancia_km=sinal["distancia_km"])
+    if audiencia == 'trabalhando':
+        def serve(a):
+            if a.get("online"):
+                return True
+            hb = a.get("last_heartbeat")
+            if not hb:
+                return False
+            if hb.tzinfo is None:
+                hb = hb.replace(tzinfo=timezone.utc)
+            return hb >= datetime.now(timezone.utc) - timedelta(hours=3)
+    else:
+        serve = _apto_ativo
+    return [a for a in aptos if a.get("fcm_token") and serve(a)]
+
+
 def despachar_prealerta():
     """Chamado PELO SCHEDULER. Envia o push se houver sinal fresco.
 
@@ -131,42 +196,50 @@ def despachar_prealerta():
         if _onl:
             return {"pulou": f"{_onl} ja online"}
 
-        aptos = _aptos(sinal["peso_kg"], sinal["lat"], sinal["lng"], st,
-                       distancia_km=sinal["distancia_km"])
-        tokens = [a["fcm_token"] for a in aptos if a["fcm_token"] and _apto_ativo(a)]
-        if not tokens:
-            logger.info("[PREALERTA] Carrinho sem entregador, mas ninguem ativo "
-                        "nos ultimos %d dias — nada enviado", DIAS_DE_ENTREGADOR_ATIVO)
-            return {"candidatos": len(aptos), "enviados": 0,
-                    "pulou": "ninguem ativo pra avisar"}
+        # A AUDIÊNCIA É CONFIGURÁVEL DESDE 06/12/2026.
+        #
+        # Nasceu fixa em "quem deu sinal nos últimos 7 dias", com o raciocínio
+        # escrito no topo deste arquivo. O número derrubou o raciocínio: no
+        # primeiro carrinho real em que isto rodou, a lista de 7 dias tinha
+        # DUAS pessoas e nenhuma abriu o app. Ver `prealerta_audiencia` em
+        # platform_settings.py.
+        alvos = _alvos_do_prealerta(st, sinal)
+        if not alvos:
+            logger.info("[PREALERTA] Carrinho sem entregador, mas ninguem pra avisar "
+                        "na audiencia configurada — nada enviado")
+            return {"enviados": 0, "pulou": "ninguem na audiencia"}
 
-        from ..services.notification_service import send_push_notification
-        enviados = 0
-        for t in tokens:
-            try:
-                send_push_notification(
-                    t,
-                    "Tem cliente montando pedido 🛵",
-                    "Um cliente está fechando um pedido agora e não há nenhum "
-                    "entregador online. Entre no app pra não perder a corrida.",
-                    {"type": "prealerta"},
-                    urgente=True,
-                    # 'entregador': canal que o app de destino não criou faz o
-                    # Android descartar em silêncio.
-                    destino="entregador",
-                    # Etiqueta própria: este aviso se substitui, e NÃO se
-                    # mistura com a oferta de um pedido real (oferta_<id>).
-                    tag="prealerta_carrinho",
-                )
-                enviados += 1
-            except Exception:
-                logger.warning("[PREALERTA] falha ao avisar um entregador", exc_info=True)
+        # Envia e GRAVA. Até 06/12 isto não deixava rastro nenhum no banco: o
+        # sinal vivia em memória e só saía uma linha no log do Render, então
+        # "será que foi push pro entregador?" não tinha resposta.
+        from .helpers import get_db_connection
+        from . import push_entregador
+
+        conn = get_db_connection()
+        if not conn:
+            return {"pulou": "banco indisponivel pra registrar o envio"}
+        try:
+            r = push_entregador.enviar(
+                conn, alvos,
+                "Tem cliente montando pedido 🛵",
+                "Um cliente está fechando um pedido agora e não há nenhum "
+                "entregador online. Entre no app pra não perder a corrida.",
+                origem="prealerta",
+                audiencia=_audiencia_configurada(st),
+                # Etiqueta própria: este aviso se substitui, e NÃO se mistura
+                # com a oferta de um pedido real (oferta_<id>).
+                tag="prealerta_carrinho",
+            )
+        finally:
+            try: conn.close()
+            except Exception: pass
 
         with _trava:
             _ultimo_envio = datetime.now(timezone.utc)
-        logger.info("[PREALERTA] Carrinho sem entregador online: %d de %d apto(s) avisado(s)",
-                    enviados, len(aptos))
-        return {"candidatos": len(aptos), "enviados": enviados}
+        logger.info("[PREALERTA] Carrinho sem entregador online: %d de %d avisado(s)",
+                    r["enviados"], len(alvos))
+        return {"candidatos": len(alvos), "enviados": r["enviados"],
+                "falhas": r["falhas"]}
     except Exception:
         logger.exception("[PREALERTA] ciclo falhou")
         return {"erro": "excecao no ciclo"}

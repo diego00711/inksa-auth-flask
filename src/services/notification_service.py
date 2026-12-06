@@ -370,7 +370,8 @@ def send_campaign(destinos: list, title: str, body: str, data: dict = None,
 
 def send_push_notification(token: str, title: str, body: str, data: dict = None,
                            urgente: bool = False, fixa: bool = False,
-                           tag: str = None, destino: str = None) -> bool:
+                           tag: str = None, destino: str = None,
+                           detalhe: dict = None) -> bool:
     """Envia push notification via FCM usando firebase_admin. Retorna True se sucesso.
 
     `fixa` = a notificação não some ao ser tocada (vira atalho, não aviso).
@@ -381,12 +382,23 @@ def send_push_notification(token: str, title: str, body: str, data: dict = None,
     app de destino não criou faz o Android descartar a notificação em silêncio**
     — ver _canal_urgente(). Omitir cai no canal seguro (existe nos três apps).
     """
-    if not token:
-        logger.warning("FCM: token ausente, notificacao ignorada")
+    # `detalhe` (opcional) recebe o MOTIVO quando falha.
+    #
+    # Devolver só False custou meia hora em 13/09/2026: o push não chegava e
+    # não havia como saber o que o FCM tinha dito. Quem não passa o dict
+    # continua recebendo o mesmo bool de antes — nada muda pros 8 pontos de
+    # chamada que já existem.
+    def _falhou(motivo):
+        if detalhe is not None:
+            detalhe['erro'] = motivo
         return False
 
+    if not token:
+        logger.warning("FCM: token ausente, notificacao ignorada")
+        return _falhou("sem token registrado")
+
     if not _init_firebase():
-        return False
+        return _falhou("Firebase sem credencial no servidor")
 
     try:
         response = messaging.send(_montar_mensagem(token, title, body, data,
@@ -396,7 +408,7 @@ def send_push_notification(token: str, title: str, body: str, data: dict = None,
         return True
     except messaging.UnregisteredError:
         logger.warning("FCM: token inválido/não registrado: %s...", token[:10])
-        return False
+        return _falhou("app desinstalado ou token trocado")
     except Exception as e:
         logger.warning("FCM send failed: %s", e)
-        return False
+        return _falhou(f"{type(e).__name__}: {e}")

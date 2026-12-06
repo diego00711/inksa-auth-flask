@@ -3787,6 +3787,151 @@ def pedidos_andamento():
 
 
 # ---------------------------------------------------------------------------
+# Chamar os entregadores: o botão, e o rastro de que chamou
+# ---------------------------------------------------------------------------
+# Em 06/12/2026 o Diego perguntou "teve um carrinho montado agora, será que foi
+# push para o entregador?". A resposta honesta era NÃO DÁ PRA SABER — o
+# pré-alerta guarda o sinal em memória e só escreve no log do Render.
+#
+# Duas rotas:
+#   GET  .../push/alvos  → quem receberia, por audiência, e os últimos envios.
+#                          NÃO manda nada: é o preview do botão.
+#   POST .../push        → manda e grava uma linha por aparelho.
+#
+# A regra de QUEM mora em utils/push_entregador.py, uma vez só, pra que o
+# número do preview e a lista do envio nunca possam divergir.
+
+
+@admin_bp.route("/entregadores/push/alvos", methods=["GET", "OPTIONS"])
+@admin_required
+def entregadores_push_alvos():
+    """Quem receberia o aviso, em cada audiência. Não envia nada."""
+    if request.method == "OPTIONS":
+        return jsonify({}), 204
+
+    from ..utils import push_entregador as pe
+
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({"status": "error", "message": "Banco indisponível."}), 500
+    try:
+        # As TRÊS contagens, sempre. Saber que "7 dias" são 2 pessoas e "todos"
+        # são 23 é o que evita apertar o botão achando que falou com a praça —
+        # foi exatamente essa surpresa que apareceu hoje.
+        opcoes = []
+        for chave in pe.AUDIENCIAS:
+            _c, rotulo, linhas = pe.listar_alvos(conn, chave)
+            opcoes.append({"chave": chave, "rotulo": rotulo, "total": len(linhas)})
+
+        chave, rotulo, linhas = pe.listar_alvos(conn, request.args.get("audiencia"))
+
+        alvos = [{
+            "id": str(l["id"]),
+            "nome": l.get("nome") or "sem nome",
+            "veiculo": l.get("veiculo") or "—",
+            "online": bool(l.get("online")),
+            "horas_sem_sinal": l.get("horas_sem_sinal"),
+        } for l in linhas]
+
+        # Últimos envios, agrupados: uma linha por disparo, não por aparelho.
+        ultimos = _fetchall(conn, """
+            SELECT origem, audiencia, titulo,
+                   MIN(sent_at)                                  AS em,
+                   COUNT(*)::int                                 AS aparelhos,
+                   COUNT(*) FILTER (WHERE entregue)::int          AS entregues
+              FROM courier_push_log
+             WHERE sent_at > now() - interval '7 days'
+          GROUP BY origem, audiencia, titulo, date_trunc('minute', sent_at)
+          ORDER BY MIN(sent_at) DESC
+             LIMIT 15
+        """) or []
+
+        return jsonify({"status": "success", "data": {
+            "audiencia": chave,
+            "rotulo": rotulo,
+            "total": len(alvos),
+            "opcoes": opcoes,
+            "alvos": alvos,
+            "limites": {"titulo": pe.MAX_TITULO, "corpo": pe.MAX_CORPO},
+            "ultimos": [{
+                "origem": u["origem"],
+                "audiencia": u.get("audiencia"),
+                "titulo": u["titulo"],
+                "em": u["em"].isoformat() if u.get("em") else None,
+                "aparelhos": u["aparelhos"],
+                "entregues": u["entregues"],
+            } for u in ultimos],
+        }}), 200
+    except Exception as e:
+        logger.error("Erro em entregadores_push_alvos: %s", e, exc_info=True)
+        return jsonify({"status": "error", "message": "Erro interno do servidor."}), 500
+    finally:
+        try: conn.close()
+        except Exception: pass
+
+
+@admin_bp.route("/entregadores/push", methods=["POST", "OPTIONS"])
+@admin_required
+@limiter.limit("10 per hour")
+def entregadores_push_enviar():
+    """Manda um aviso escrito à mão para os entregadores da audiência escolhida.
+
+    ⚠️ O teto de 10 por hora é de propósito, e não é sobre carga de servidor:
+    é sobre a pessoa do outro lado. Entregador que recebe aviso demais silencia
+    a notificação do app — e quem silencia NÃO religa.
+    """
+    if request.method == "OPTIONS":
+        return jsonify({}), 204
+
+    from ..utils import push_entregador as pe
+
+    corpo_req = request.get_json(silent=True) or {}
+    titulo = str(corpo_req.get("titulo") or "").strip()
+    texto = str(corpo_req.get("corpo") or "").strip()
+
+    if not titulo or not texto:
+        return jsonify({"status": "error",
+                        "message": "Escreva o título e a mensagem."}), 400
+    if len(titulo) > pe.MAX_TITULO or len(texto) > pe.MAX_CORPO:
+        return jsonify({"status": "error",
+                        "message": f"Título até {pe.MAX_TITULO} e mensagem até "
+                                   f"{pe.MAX_CORPO} caracteres."}), 400
+
+    admin_id, _tipo, _err = get_user_id_from_token(request.headers.get("Authorization"))
+
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({"status": "error", "message": "Banco indisponível."}), 500
+    try:
+        chave, rotulo, linhas = pe.listar_alvos(conn, corpo_req.get("audiencia"))
+        if not linhas:
+            return jsonify({"status": "error",
+                            "message": "Ninguém nesta lista tem aparelho registrado."}), 400
+
+        r = pe.enviar(conn, linhas, titulo, texto,
+                      origem="admin", audiencia=chave, enviado_por=admin_id)
+
+        log_admin_action_auto(
+            "PushEntregador",
+            f'Aviso "{titulo}" para {rotulo}: {r["enviados"]} de {len(linhas)} aparelho(s)')
+
+        return jsonify({"status": "success", "data": {
+            "audiencia": chave, "rotulo": rotulo,
+            "aparelhos": len(linhas),
+            "enviados": r["enviados"],
+            "falhas": r["falhas"],
+            # O MOTIVO, não só a contagem: "falhou" sem motivo é adivinhação.
+            "erros": r["erros"][:10],
+        }}), 200
+    except Exception as e:
+        logger.error("Erro em entregadores_push_enviar: %s", e, exc_info=True)
+        return jsonify({"status": "error", "message": "Erro interno do servidor."}), 500
+    finally:
+        try: conn.close()
+        except Exception: pass
+
+
+# ---------------------------------------------------------------------------
 # Lojas agora: a lista por trás do cartão "Lojas abertas agora"
 # ---------------------------------------------------------------------------
 # "1 de 17" não diz nada acionável. As perguntas que vêm logo atrás são sempre
