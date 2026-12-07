@@ -3710,18 +3710,43 @@ def admin_arquivar_pedido(order_id):
 # E `travado` compara o segundo relógio com o que é aceitável PARA AQUELE
 # ESTÁGIO: 10 min sem ninguém aceitar é grave, 40 min preparando é normal.
 # Teto único trataria os dois igual e não serviria pra nenhum.
-TETO_POR_STATUS = {
+# A LISTA de status NÃO se escreve aqui. Ela já existe, e em dois lugares que
+# concordam entre si: STATUS_DISPLAY_MAP (routes/orders.py) e as colunas do
+# painel do restaurante — Pendente → Aceito → Preparando → Pronto → Aguardando
+# Retirada → Saiu para Entrega → Entregue. É essa a fila de verdade, e é ela que
+# o parceiro lê na tela dele.
+#
+# Escrever a lista à mão foi o que me fez inventar "ready_for_pickup" e
+# "on_the_way": dois status que NUNCA existiram no sistema, dentro de um filtro
+# que por isso não casava com nada. A lista anterior tinha o mesmo defeito, com
+# "on_the_way" e "in_progress". Duas listas escritas à mão divergem, e ninguém vê.
+#
+# Então EM_VOO é DERIVADO do mapa: tudo que o painel conhece, menos o que já
+# terminou. Status novo no painel entra aqui sozinho, com o teto padrão. O pior
+# erro possível passou a ser "sobra um status na tela" em vez de "o pedido fica
+# invisível" — e essa é a direção certa pra errar.
+from .orders import STATUS_DISPLAY_MAP
+
+# Fim de linha: aqui o pedido já saiu de voo. ("canceled" com um L é grafia de
+# dado antigo que ainda aparece no banco — ver o KPI do dashboard.)
+STATUS_TERMINAIS = {
+    "delivered", "delivery_failed", "cancelled", "canceled", "archived",
+}
+
+EM_VOO = tuple(s for s in STATUS_DISPLAY_MAP if s not in STATUS_TERMINAIS)
+
+# Aqui mora SÓ o tempo que cada estágio aguenta — nunca a lista.
+_TETO_MIN = {
     "pending": 10,               # ninguém aceitou ainda — o mais urgente
     "awaiting_payment": 20,      # PIX não caiu
     "accepted": 20,              # aceitou e não começou
     "preparing": 45,             # na cozinha
     "ready": 15,                 # pronto no balcão esperando quem leve
-    "ready_for_pickup": 15,
     "accepted_by_delivery": 20,  # entregador aceitou e não saiu
     "delivering": 45,            # na rua
-    "on_the_way": 45,
 }
-EM_VOO = tuple(TETO_POR_STATUS.keys())
+TETO_PADRAO_MIN = 30
+TETO_POR_STATUS = {s: _TETO_MIN.get(s, TETO_PADRAO_MIN) for s in EM_VOO}
 
 
 @admin_bp.route("/pedidos/andamento", methods=["GET", "OPTIONS"])
@@ -3774,11 +3799,12 @@ def pedidos_andamento():
         for r in linhas:
             status = r.get("status") or ""
             parado = r.get("minutos_no_status") or 0
-            teto = TETO_POR_STATUS.get(status, 45)
+            teto = TETO_POR_STATUS.get(status, TETO_PADRAO_MIN)
             pedidos.append({
                 "id": str(r["id"]),
                 "numero": r.get("numero"),
                 "status": status,
+                "status_label": STATUS_DISPLAY_MAP.get(status, status),
                 "total_amount": _safe_float(r.get("total_amount")),
                 "payment_method": r.get("payment_method") or "—",
                 "entrega_propria": (r.get("delivery_type") or "") == "own",
