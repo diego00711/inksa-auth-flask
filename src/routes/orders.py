@@ -2944,6 +2944,77 @@ def accept_order_by_delivery(order_id):
             conn.close()
             logger.info("Conexão com banco fechada em accept_order_by_delivery")
 
+@orders_bp.route('/<uuid:order_id>/parado', methods=['POST'])
+def restaurante_sinaliza_parado(order_id):
+    """A loja avisa que o pedido dela está parado esperando alguém buscar.
+
+    POR QUE ISTO EXISTE, em uma frase: em 07/12/2026 a Me Mimei soube do
+    problema em 8 MINUTOS e não tinha onde clicar.
+
+    O pedido #1037 ficou 1h44 parado porque o app do entregador que já tinha
+    aceitado saiu do ar. A dona percebeu quase na hora, escreveu no WhatsApp às
+    15:18 e ligou duas vezes. Ninguém viu. O relógio do admin só acusaria aos
+    20 min, e nenhuma regra automática chegaria perto dos 8.
+
+    Quem está com a comida na mão vendo ela esfriar é o melhor sensor que a
+    operação tem. Faltava o fio ligando esse sensor à tela de quem resolve.
+
+    Guarda a PRIMEIRA vez: apertar de novo não reinicia o relógio, senão o
+    admin perde justamente a informação que importa, que é há quanto tempo a
+    loja está esperando. Quem apaga é o gatilho do banco, quando o pedido anda.
+    """
+    conn = None
+    try:
+        user_auth_id, user_type, error = get_user_id_from_token(request.headers.get('Authorization'))
+        if error:
+            return error
+        if user_type != 'restaurant':
+            return jsonify({"error": "Apenas restaurantes podem sinalizar"}), 403
+
+        conn = get_db_connection()
+        with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+            cur.execute("""
+                UPDATE orders o
+                   SET loja_parado_at = COALESCE(o.loja_parado_at, NOW())
+                  FROM restaurant_profiles rp
+                 WHERE o.id = %s
+                   AND o.restaurant_id = rp.id
+                   AND rp.user_id = %s
+                   AND o.archived_at IS NULL
+                   AND o.status NOT IN ('delivered', 'delivery_failed',
+                                        'cancelled', 'archived')
+             RETURNING o.numero, o.status, o.loja_parado_at
+            """, (str(order_id), user_auth_id))
+            linha = cur.fetchone()
+
+            if not linha:
+                # Um 404 seco aqui faria a loja achar que o botão quebrou. Os
+                # dois motivos possíveis são bem diferentes e ela precisa saber
+                # qual é: ou o pedido não é dela, ou ele já terminou.
+                return jsonify({"error": "Pedido não encontrado, já finalizado, "
+                                         "ou não é deste restaurante."}), 404
+            conn.commit()
+
+        logger.info("[LOJA PARADO] pedido #%s em %s sinalizado pela loja",
+                    linha['numero'], linha['status'])
+
+        return jsonify({"success": True, "data": {
+            "numero": linha['numero'],
+            "status": linha['status'],
+            "avisado_em": linha['loja_parado_at'].isoformat() if linha['loja_parado_at'] else None,
+        }}), 200
+    except Exception as e:
+        logger.error("Erro em restaurante_sinaliza_parado: %s", e, exc_info=True)
+        if conn:
+            try: conn.rollback()
+            except Exception: pass
+        return jsonify({"error": "Erro interno do servidor"}), 500
+    finally:
+        if conn:
+            try: conn.close()
+            except Exception: pass
+
+
 @orders_bp.route('/<uuid:order_id>/restaurant-accept', methods=['PATCH'])
 def restaurant_accept_order(order_id):
     """Restaurante aceita pedido informando tempo estimado de preparo."""

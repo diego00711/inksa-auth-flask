@@ -3783,7 +3783,24 @@ def pedidos_andamento():
                      AS minutos_no_status,
                    rp.restaurant_name AS loja,
                    NULLIF(TRIM(CONCAT_WS(' ', cp.first_name, cp.last_name)), '') AS cliente,
-                   NULLIF(TRIM(CONCAT_WS(' ', dp.first_name, dp.last_name)), '') AS entregador
+                   NULLIF(TRIM(CONCAT_WS(' ', dp.first_name, dp.last_name)), '') AS entregador,
+                   -- Há quanto tempo o app do entregador não dá sinal.
+                   --
+                   -- ⚠️ SILÊNCIO NÃO PROVA QUE ELE SUMIU. O heartbeat é um
+                   -- setInterval de 2 min DENTRO do app, e o Android suspende
+                   -- isso com a tela apagada: entregador pilotando com o celular
+                   -- no bolso fica em silêncio e está trabalhando. Este número
+                   -- INFORMA uma pessoa, não decide nada sozinho — é exatamente
+                   -- por isso que não existe devolução automática pra fila.
+                   floor(EXTRACT(EPOCH FROM (now() - dp.last_heartbeat)) / 60)::int
+                     AS sem_sinal_min,
+                   -- A loja apertou "meu pedido está parado". É o sinal mais
+                   -- confiável desta tela: quem está com a comida na mão vendo
+                   -- ela esfriar não se engana. No #1037 a Me Mimei soube em 8
+                   -- minutos; o relógio só acusaria em 20. O gatilho do banco
+                   -- zera isto sozinho assim que o pedido anda.
+                   floor(EXTRACT(EPOCH FROM (now() - o.loja_parado_at)) / 60)::int
+                     AS loja_parado_min
               FROM {ORDERS_TABLE} o
               LEFT JOIN restaurant_profiles rp ON o.restaurant_id = rp.id
               LEFT JOIN client_profiles cp     ON o.client_id = cp.id
@@ -3812,6 +3829,8 @@ def pedidos_andamento():
                 "loja": r.get("loja") or "—",
                 "cliente": r.get("cliente") or "Cliente",
                 "entregador": r.get("entregador"),
+                "sem_sinal_min": r.get("sem_sinal_min"),
+                "loja_parado_min": r.get("loja_parado_min"),
                 "minutos": r.get("minutos") or 0,
                 "minutos_no_status": parado,
                 "teto": teto,
@@ -3823,9 +3842,134 @@ def pedidos_andamento():
             "pedidos": pedidos,
             "total": len(pedidos),
             "travados": sum(1 for p in pedidos if p["travado"]),
+            # À parte do relógio de propósito: "a loja avisou" não é a mesma
+            # coisa que "passou do tempo", e é mais forte.
+            "sinalizados": sum(1 for p in pedidos if p["loja_parado_min"] is not None),
         }}), 200
     except Exception as e:
         logger.error("Erro em pedidos_andamento: %s", e, exc_info=True)
+        return jsonify({"status": "error", "message": "Erro interno do servidor."}), 500
+    finally:
+        try: conn.close()
+        except Exception: pass
+
+
+@admin_bp.route("/pedidos/<uuid:order_id>/devolver-fila", methods=["POST", "OPTIONS"])
+@admin_required
+@limiter.limit("30 per hour")
+def pedido_devolver_fila(order_id):
+    """Tira o pedido do entregador que aceitou e devolve pra fila.
+
+    NA MÃO, de propósito — e esta é a parte que não pode virar automática sem
+    pensar. Ver o aviso do heartbeat na consulta acima: o silêncio do app não
+    distingue "o entregador sumiu" de "o entregador está pilotando com a tela
+    apagada". Devolver errado é PIOR que devolver tarde: dois entregadores
+    chegam na loja, ela entrega pra quem apareceu primeiro, e o outro rodou de
+    graça. Com 3 ou 4 ativos, perder um é um quarto da frota.
+
+    Por isso quem decide é uma pessoa olhando a tela, com o tempo de silêncio e
+    o aviso da loja na frente dela.
+
+    O aviso ao entregador anterior NÃO é cortesia: é o que impede os dois na
+    loja. Se ele falhar, a resposta diz — quem apertou precisa saber que agora
+    tem que ligar.
+    """
+    if request.method == "OPTIONS":
+        return jsonify({}), 204
+
+    from ..utils import push_entregador as pe
+
+    admin_id, _tipo, _err = get_user_id_from_token(request.headers.get("Authorization"))
+
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({"status": "error", "message": "Banco indisponível."}), 500
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+            # O entregador tem que ser lido ANTES: o UPDATE apaga o vínculo, e
+            # depois dele não há mais pra quem avisar.
+            cur.execute(f"""
+                SELECT o.id, o.numero, o.status, o.delivery_id,
+                       dp.fcm_token,
+                       NULLIF(TRIM(CONCAT_WS(' ', dp.first_name, dp.last_name)), '')
+                         AS entregador,
+                       rp.restaurant_name AS loja
+                  FROM {ORDERS_TABLE} o
+                  LEFT JOIN delivery_profiles   dp ON o.delivery_id = dp.id
+                  LEFT JOIN restaurant_profiles rp ON o.restaurant_id = rp.id
+                 WHERE o.id = %s
+            """, (str(order_id),))
+            ped = cur.fetchone()
+
+            if not ped:
+                return jsonify({"status": "error",
+                                "message": "Pedido não encontrado."}), 404
+            if not ped["delivery_id"]:
+                return jsonify({"status": "error",
+                                "message": "Este pedido não tem entregador designado."}), 400
+            if ped["status"] != "accepted_by_delivery":
+                return jsonify({"status": "error",
+                                "message": "Só dá pra devolver pedido que o entregador "
+                                           "aceitou e ainda NÃO retirou. Este está em "
+                                           f'"{STATUS_DISPLAY_MAP.get(ped["status"], ped["status"])}".'}), 400
+
+            # O status no WHERE é o que segura dois cliques ao mesmo tempo: o
+            # segundo não encontra linha e sai pelo 409, em vez de devolver duas
+            # vezes um pedido que já voltou e foi pego por outro.
+            cur.execute(f"""
+                UPDATE {ORDERS_TABLE}
+                   SET delivery_id = NULL,
+                       status = 'ready',
+                       updated_at = NOW()
+                 WHERE id = %s AND status = 'accepted_by_delivery'
+             RETURNING id
+            """, (str(order_id),))
+            if not cur.fetchone():
+                conn.rollback()
+                return jsonify({"status": "error",
+                                "message": "O pedido mudou de estado agora mesmo. "
+                                           "Recarregue a lista."}), 409
+        conn.commit()
+
+        # Avisa o entregador anterior. Tag própria: este aviso NÃO pode ser
+        # substituído pela chamada genérica de corrida, é o oposto dela.
+        avisado, motivo = False, None
+        token = (ped["fcm_token"] or "").strip()
+        if token:
+            r = pe.enviar(
+                conn,
+                [{"id": ped["delivery_id"], "fcm_token": token,
+                  "nome": ped["entregador"] or "entregador"}],
+                "Pedido devolvido pra fila",
+                f'O pedido #{ped["numero"]} da {ped["loja"] or "loja"} voltou pra fila. '
+                f"Não precisa ir buscar.",
+                origem="devolucao_fila",
+                enviado_por=admin_id,
+                dados={"order_id": str(order_id)},
+                tag="pedido_devolvido",
+            )
+            avisado = r["enviados"] > 0
+            if not avisado:
+                motivo = (r["erros"] or ["o FCM recusou sem dizer o motivo"])[0]
+        else:
+            motivo = "esse entregador não tem aparelho registrado"
+
+        log_admin_action_auto(
+            "DevolverPedidoFila",
+            f'Pedido #{ped["numero"]} tirado de {ped["entregador"] or "entregador"} '
+            f'e devolvido pra fila. Aviso: {"enviado" if avisado else "FALHOU"}')
+
+        return jsonify({"status": "success", "data": {
+            "numero": ped["numero"],
+            "entregador_anterior": ped["entregador"],
+            "avisado": avisado,
+            # Sem o motivo, "não avisado" vira adivinhação na hora errada.
+            "aviso_erro": motivo,
+        }}), 200
+    except Exception as e:
+        logger.error("Erro em pedido_devolver_fila: %s", e, exc_info=True)
+        try: conn.rollback()
+        except Exception: pass
         return jsonify({"status": "error", "message": "Erro interno do servidor."}), 500
     finally:
         try: conn.close()
