@@ -211,15 +211,23 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_
     # arquivado, então o Diego arquivava e o número não se movia. Foi
     # exatamente o que aconteceu com o #1030 e o #1031 em 02/12/2026: os dois
     # arquivados, o painel teimando em dizer 3.
+    # 🔑 07/12/2026: o cartão e a LISTA agora leem a MESMA constante.
+    # Eram duas listas escritas à mão (o cartão com 6 estados, a lista com 9) e
+    # é assim que o número e a tela passam a discordar sem ninguém notar — o
+    # mesmo erro que fez o cartão de cancelados mentir por meses. Quem inventar
+    # estado novo mexe em TETO_POR_STATUS e os dois lados andam juntos.
+    #
+    # ⚠️ Isto acrescenta `awaiting_payment` ao cartão: um PIX que nunca caiu
+    # passa a contar como pedido em andamento. É de propósito — ele está mesmo
+    # em voo e hoje não aparecia em lugar nenhum. A lista marca como TRAVADO
+    # depois de 20 min, que é o sinal pra arquivar.
     row = _fetchrow(conn, f"""
         SELECT
-          SUM(CASE WHEN status IN ('pending','accepted','preparing','ready',
-                                   'accepted_by_delivery','delivering')
-                   THEN 1 ELSE 0 END)::int AS in_progress,
+          SUM(CASE WHEN status = ANY(%s) THEN 1 ELSE 0 END)::int AS in_progress,
           SUM(CASE WHEN status IN ('cancelled','canceled') THEN 1 ELSE 0 END)::int AS canceled
         FROM {ORDERS_TABLE}
        WHERE archived_at IS NULL
-    """) or {}
+    """, (list(EM_VOO),)) or {}
     payload["kpis"]["ordersInProgress"] = _safe_int(row.get("in_progress"))
     payload["kpis"]["ordersCanceled"]   = _safe_int(row.get("canceled"))
 
@@ -3727,13 +3735,23 @@ def pedidos_andamento():
     if not conn:
         return jsonify({"status": "error", "message": "Banco indisponível."}), 500
     try:
-        linhas = _fetchall(conn, f"""
+        # ⚠️ NÃO voltar para _fetchall aqui. Ele devolve [] quando a query
+        # falha, e foi exatamente isso que escondeu o defeito abaixo por um dia
+        # inteiro: eu tinha escrito `o.delivery_type`, coluna que NÃO existe em
+        # orders (ela mora em restaurant_profiles, é atributo da LOJA). A query
+        # estourava, o except engolia, a rota devolvia 200 com lista vazia e a
+        # tela dizia "Nada em voo" com um pedido de R$ 94,68 na rua.
+        # Aqui a falha TEM que subir: lista vazia e consulta quebrada não podem
+        # ter a mesma cara. Mesma lição do job de horário que morreu 39 h calado.
+        with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+            cur.execute(f"""
             SELECT o.id,
                    o.numero,
                    o.status,
                    o.total_amount,
                    o.payment_method,
-                   o.delivery_type,
+                   rp.delivery_type AS delivery_type,
+                   o.is_pickup,
                    o.created_at,
                    floor(EXTRACT(EPOCH FROM (now() - o.created_at)) / 60)::int AS minutos,
                    floor(EXTRACT(EPOCH FROM (now() - COALESCE(o.updated_at, o.created_at))) / 60)::int
@@ -3749,7 +3767,8 @@ def pedidos_andamento():
                AND o.archived_at IS NULL
           ORDER BY o.created_at ASC
              LIMIT 200
-        """, (list(EM_VOO),)) or []
+            """, (list(EM_VOO),))
+            linhas = [dict(r) for r in cur.fetchall()]
 
         pedidos = []
         for r in linhas:
@@ -3763,6 +3782,7 @@ def pedidos_andamento():
                 "total_amount": _safe_float(r.get("total_amount")),
                 "payment_method": r.get("payment_method") or "—",
                 "entrega_propria": (r.get("delivery_type") or "") == "own",
+                "retirada": bool(r.get("is_pickup")),
                 "loja": r.get("loja") or "—",
                 "cliente": r.get("cliente") or "Cliente",
                 "entregador": r.get("entregador"),
