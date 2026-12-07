@@ -252,6 +252,13 @@ def _get_eligible_orders(conn, partner_type: str, partner_id: str, period_start,
         cur.execute(
             f"""
             SELECT id,
+                   -- Data de entrega, devolvida pra que o repasse possa gravar
+                   -- a COBERTURA REAL em period_start (ver _processar / o
+                   -- comentario em _VARREDURA_DIAS). Sem isso o period_start
+                   -- gravado seria a borda da varredura (120 dias atras) e o
+                   -- modal de detalhe do admin mostraria "Periodo: 09/08 —
+                   -- 07/12" num repasse de tres entregas de dezembro.
+                   COALESCE(completed_at, created_at) AS entregue_em,
                    COALESCE({amount_col}, 0)      AS repasse,
                    COALESCE(delivery_fee, 0)      AS delivery_fee,
                    COALESCE(comissao_plataforma, 0) AS comissao_historica
@@ -590,8 +597,16 @@ def process_automatic_payouts(
                 # dinheiro e deve a comissão).
                 net_to_pay, deducted = _apply_cash_debt_netting(conn, ptype, pid, net)
 
+                # COBERTURA REAL, nao a borda da varredura. A janela de
+                # busca e larga de proposito (_VARREDURA_DIAS), mas o que fica
+                # GRAVADO no repasse tem que ser o periodo que ele de fato
+                # cobre, senao a tela mente. `orders` ja vem ordenado por data
+                # de entrega ASC, entao o primeiro e o mais antigo -- nao
+                # precisa de min().
+                cobertura_inicio = orders[0].get("entregue_em") or period_start
+
                 record = _insert_payout(
-                    conn, ptype, pid, period_start, period_end,
+                    conn, ptype, pid, cobertura_inicio, period_end,
                     gross, comm, net_to_pay, per_order,
                     cash_debt_deducted=deducted, cycle_type=cycle,
                 )
