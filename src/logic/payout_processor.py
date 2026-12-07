@@ -29,6 +29,15 @@ def get_commission_rate() -> Decimal:
 # nível; este é só o padrão de quando o nível não disser.
 _EXPRESS_DIAS = 2
 
+# Quantos dias pra TRAS cada ciclo varre. Nao e o tamanho do ciclo: o que
+# define o ciclo e o FIM da janela (period_end) e o dia em que ele roda
+# (is_payout_day). O inicio e largo de proposito porque quem impede pagar
+# duas vezes e o `payout_id IS NULL` em _get_eligible_orders, nao a janela.
+# Janela estreita nao protegia de nada -- so criava a chance de PERDER um
+# pedido entregue fora dela, que ficava orfao pra sempre (nenhuma rodada
+# futura o alcancava, porque toda rodada olhava so os ultimos 7/14 dias).
+_VARREDURA_DIAS = 120
+
 
 def _delivery_ids_express(conn) -> set:
     """IDs dos entregadores cujo nível do Clube dá repasse express.
@@ -129,20 +138,17 @@ def _period_bounds(cycle_type: str, reference_date: date = None):
         # Início largo de propósito: _get_eligible_orders já ignora o que foi
         # pago (payout_id IS NOT NULL), então janela ampla só recolhe atrasado,
         # nunca paga duas vezes.
-        return fim - timedelta(days=45), fim
+        return fim - timedelta(days=_VARREDURA_DIAS), fim
     if cycle_type == "monthly":
         # O ciclo mensal roda no dia 1 e paga o MES ANTERIOR inteiro. Antes
         # cobria do dia 1 do mes CORRENTE ate agora — ou seja, so as primeiras
         # horas do proprio dia 1: pedidos do meio do mes nunca entravam em
         # repasse mensal nenhum (ficavam orfaos com payout_status=pending).
         first_this = datetime(today.year, today.month, 1, 0, 0, 0, tzinfo=timezone.utc)
-        last_prev = first_this - timedelta(days=1)
-        start = datetime(last_prev.year, last_prev.month, 1, 0, 0, 0, tzinfo=timezone.utc)
-        return start, first_this
-    elif cycle_type == "bi-weekly":
-        start = (now - timedelta(days=14)).replace(microsecond=0)
-    else:  # weekly
-        start = (now - timedelta(days=7)).replace(microsecond=0)
+        return first_this - timedelta(days=_VARREDURA_DIAS), first_this
+    # Semanal e quinzenal: o FIM e o que define o ciclo; o inicio e largo.
+    # Ver _VARREDURA_DIAS -- mesma logica ja comentada no express acima.
+    start = (now - timedelta(days=_VARREDURA_DIAS)).replace(microsecond=0)
     return start, now
 
 
@@ -255,8 +261,16 @@ def _get_eligible_orders(conn, partner_type: str, partner_id: str, period_start,
               AND {pagamento_clause}
               AND {payout_col} IS NULL
               AND COALESCE({amount_col}, 0) > 0
-              AND updated_at >= %s AND updated_at <= %s
-            ORDER BY updated_at ASC
+              -- Janela pela DATA DE ENTREGA, nao por updated_at. updated_at
+              -- muda a cada toque no pedido (arquivamento, correcao, trigger)
+              -- e ja foi medido 3 dias a frente da entrega num pedido
+              -- ENTREGUE (e 63 dias num cancelado). Com janela de 7 dias
+              -- isso comia metade da margem e o pedido sumia do ciclo.
+              -- completed_at esta preenchido em todos os entregues;
+              -- created_at e so rede de seguranca.
+              AND COALESCE(completed_at, created_at) >= %s
+              AND COALESCE(completed_at, created_at) <= %s
+            ORDER BY COALESCE(completed_at, created_at) ASC
             """,
             (partner_id, period_start, period_end),
         )
@@ -365,7 +379,7 @@ def _apply_cash_debt_netting(conn, partner_type, partner_id, net_gross: float):
 
 def _insert_payout(conn, partner_type, partner_id, period_start, period_end,
                    total_gross, commission_fee, total_net, per_order,
-                   cash_debt_deducted: float = 0.0):
+                   cash_debt_deducted: float = 0.0, cycle_type: str = None):
     """Inserts payouts + payout_items rows, updates orders. Returns payout summary dict.
 
     total_net = valor a PAGAR por PIX (já líquido do abatimento da dívida em
@@ -393,13 +407,18 @@ def _insert_payout(conn, partner_type, partner_id, period_start, period_end,
             INSERT INTO payouts (
                 id, partner_id, partner_type,
                 amount, total_gross, commission_fee, total_net, cash_debt_deducted,
-                period_start, period_end,
+                period_start, period_end, cycle_type,
                 status, payment_method, payment_ref, created_at, updated_at
-            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
+            ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, NOW(), NOW())
             """,
             (payout_id, partner_id, partner_type,
              total_net, total_gross, commission_fee, total_net, cash_debt_deducted,
              period_start, period_end,
+             # A coluna tem default 'monthly', mas default NAO vale quando a
+             # coluna e citada no INSERT -- passar None gravaria NULL. Entao o
+             # fallback mora aqui. Sem isso, TODO repasse nascia 'monthly',
+             # express e semanal incluidos, e o rotulo na tela mentia.
+             cycle_type or 'monthly',
              status, pay_method, pay_ref),
         )
 
@@ -574,7 +593,7 @@ def process_automatic_payouts(
                 record = _insert_payout(
                     conn, ptype, pid, period_start, period_end,
                     gross, comm, net_to_pay, per_order,
-                    cash_debt_deducted=deducted,
+                    cash_debt_deducted=deducted, cycle_type=cycle,
                 )
                 created.append(record)
                 logger.info(

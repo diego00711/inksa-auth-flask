@@ -274,7 +274,7 @@ def list_payouts():
             cur.execute(
                 f"""
                 SELECT p.id, p.partner_type, p.partner_id,
-                       p.period_start, p.period_end,
+                       p.period_start, p.period_end, p.cycle_type,
                        p.total_gross, p.commission_fee, p.total_net,
                        COALESCE(p.cash_debt_deducted, 0) AS cash_debt_deducted,
                        p.status, p.payment_method, p.payment_ref,
