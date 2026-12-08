@@ -157,7 +157,8 @@ _SQL_ENTREGADORES = f"""
 """
 
 
-def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_operacao=False):
+def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10,
+                             with_operacao=False, kpis_periodo=False):
     # leitura apenas -> autocommit evita “aborted transaction”
     try: conn.autocommit = True
     except Exception: pass
@@ -193,16 +194,22 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_
     # de Relatórios mostrava "Pedidos no período: 0" ao lado de uma aba que
     # dizia R$ 505,88 no MESMO período — o rótulo mentia, não a conta.
     #
-    # Agora: COM from/to (é a tela de Relatórios) os KPIs são do período.
-    # SEM from/to (dashboard e painel de TV) nada muda — continua hoje pros
-    # contadores de hoje e all-time pro resto. Quem chamar sem data não
-    # percebe diferença nenhuma.
+    # ⚠️ 08/12/2026, MESMO DIA: a primeira versão disto ligava o período
+    # sozinha quando `date_from`/`date_to` chegavam. Isso QUEBROU o
+    # /dashboard, que também manda from/to (pro gráfico e pra lista) mas tem
+    # cartões escritos "Pedidos HOJE" e "Volume vendido" no sentido de tudo.
+    # Resultado: "Pedidos hoje" passou a mostrar os 8 dos últimos 7 dias, e o
+    # volume caiu de R$ 1.179,41 pra R$ 505,88. O Diego viu na hora.
+    #
+    # Então o período é OPT-IN: só vale com `kpis_periodo=True`, que só a
+    # tela de Relatórios pede (`?kpis=periodo`). Mandar data continua
+    # afetando só a série e a lista, como sempre foi.
     #
     # `restaurantsPending`, `activeDeliverymen` e `ordersInProgress` NÃO
     # entram aqui de propósito: são estado de AGORA, não acumulado de
     # período. O front marca esses três com a etiqueta "agora".
     # ------------------------------------------------------------------
-    tem_periodo = bool(date_from and date_to)
+    tem_periodo = bool(date_from and date_to and kpis_periodo)
     _JAN = ("(created_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN %s AND %s"
             if tem_periodo else "TRUE")
     _JANP = (date_from, date_to) if tem_periodo else ()
@@ -1413,12 +1420,16 @@ def admin_overview():
     # lista num round-trip só, mas não mostra o bloco de pendências. Sem isso
     # ela pagaria por uma query que não desenha em lugar nenhum.
     quer_operacao = (request.args.get("operacao") or "1") != "0"
+    # `kpis=periodo`: os cartões passam a ser DO PERÍODO. Só a tela de
+    # Relatórios pede. Sem isso o /dashboard mantém "hoje"/all-time.
+    kpis_periodo = (request.args.get("kpis") or "").lower() == "periodo"
     conn = get_db_connection()
     if not conn:
         return jsonify({"status": "error", "message": "DB connection error"}), 500
     try:
         p = _build_dashboard_payload(conn, date_from, date_to, limit,
-                                     with_operacao=quer_operacao)
+                                     with_operacao=quer_operacao,
+                                     kpis_periodo=kpis_periodo)
         return jsonify({"status": "success", "data": {
             "kpis": p["kpis"],
             "chartData": p["chartData"],
