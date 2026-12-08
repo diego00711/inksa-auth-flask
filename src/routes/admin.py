@@ -177,6 +177,10 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10,
             "platformCommission": 0.0,
             "deliveryMargin": 0.0,
             "platformRevenue": 0.0,
+            "platformUnassigned": 0.0,
+            "platformNet": 0.0,
+            "platformNoSplitCount": 0,
+            "platformNoSplitAmount": 0.0,
         },
         "chartData": [],
         "recentOrders": [],
@@ -1348,17 +1352,40 @@ def admin_tv_stats():
         base = _build_dashboard_payload(conn, limit=8, with_operacao=True)
         k = base.get("kpis", {})
 
+        # "Sua receita" no painel de parede é LÍQUIDA, igual ao cartão do
+        # /dashboard. Mesma regra: o desconto que a plataforma bancou entra
+        # (é custo real), e pedido SEM rateio nenhum fica de fora da conta —
+        # ver o comentário longo em _build_dashboard_payload. Se as duas telas
+        # usassem contas diferentes pro mesmo rótulo, a parede e o painel
+        # mostrariam números diferentes pro Diego no mesmo minuto.
         today = _fetchrow(conn, f"""
             SELECT COALESCE(SUM(total_amount),0)        AS revenue,
                    COALESCE(SUM(comissao_plataforma),0) AS commission,
-                   COALESCE(SUM(margem_frete),0)        AS margin
-              FROM {ORDERS_TABLE}
-             WHERE {_HOJE_SP('created_at')}
-               AND status IN ('delivered','completed')
+                   COALESCE(SUM(margem_frete),0)        AS margin,
+                   COALESCE(SUM(CASE WHEN tem_rateio THEN
+                         total_amount
+                         - COALESCE(comissao_plataforma,0)
+                         - COALESCE(margem_frete,0)
+                         - COALESCE(valor_repassado_restaurante,0)
+                         - COALESCE(valor_repassado_entregador,0)
+                       ELSE 0 END),0)                   AS unassigned
+              FROM (
+                SELECT total_amount, comissao_plataforma, margem_frete,
+                       valor_repassado_restaurante, valor_repassado_entregador,
+                       (COALESCE(comissao_plataforma,0) <> 0
+                        OR COALESCE(margem_frete,0) <> 0
+                        OR COALESCE(valor_repassado_restaurante,0) <> 0
+                        OR COALESCE(valor_repassado_entregador,0) <> 0) AS tem_rateio
+                  FROM {ORDERS_TABLE}
+                 WHERE {_HOJE_SP('created_at')}
+                   AND status IN ('delivered','completed')
+              ) t
         """) or {}
         revenue_today = _safe_float(today.get("revenue"))
         platform_today = round(
-            _safe_float(today.get("commission")) + _safe_float(today.get("margin")), 2
+            _safe_float(today.get("commission"))
+            + _safe_float(today.get("margin"))
+            + _safe_float(today.get("unassigned")), 2
         )
 
         # "Online" não quer dizer que recebe pedido. `aptos` aplica a mesma
@@ -1398,7 +1425,7 @@ def admin_tv_stats():
             "revenueToday":         revenue_today,
             "platformRevenueToday": platform_today,
             "revenueTotal":         k.get("totalRevenue", 0.0),
-            "platformRevenueTotal": k.get("platformRevenue", 0.0),
+            "platformRevenueTotal": k.get("platformNet", k.get("platformRevenue", 0.0)),
             "deliverymenOnline":    deliverymen_online,
             "deliverymenEligible":  deliverymen_eligible,
             "deliverymenNoCoord":   _safe_int(ent.get("sem_coord")),
