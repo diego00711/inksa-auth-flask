@@ -261,7 +261,13 @@ def _get_eligible_orders(conn, partner_type: str, partner_id: str, period_start,
                    COALESCE(completed_at, created_at) AS entregue_em,
                    COALESCE({amount_col}, 0)      AS repasse,
                    COALESCE(delivery_fee, 0)      AS delivery_fee,
-                   COALESCE(comissao_plataforma, 0) AS comissao_historica
+                   -- ⚠️ SEM COALESCE DE PROPOSITO. O NULL aqui significa
+                   -- "pedido velho, de antes da coluna existir" e o 0
+                   -- significa "comissao zero de verdade" (Embaixador).
+                   -- Zerar o NULL apagava a diferenca entre os dois, e
+                   -- _calculate_amounts caia no fallback de 15% em todo
+                   -- repasse de Embaixador. Ver o comentario de la.
+                   comissao_plataforma            AS comissao_historica
             FROM orders
             WHERE {partner_col} = %s
               AND status IN ('delivered', 'delivery_failed')
@@ -302,15 +308,26 @@ def _calculate_amounts(orders, partner_type: str, commission_rate: Decimal):
     for order in orders:
         net = Decimal(str(order["repasse"] or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         if partner_type == "restaurant":
-            comm = Decimal(str(order.get("comissao_historica") or 0)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-            if comm <= 0:
-                # Fallback so para pedidos antigos sem comissao_plataforma
-                # gravada (antes dessa coluna existir) -- reconstroi com a
-                # taxa atual como melhor esforco.
+            bruta = order.get("comissao_historica")
+            if bruta is None:
+                # ⚠️ So entra aqui pedido ANTIGO, de antes de a coluna
+                # comissao_plataforma existir -- reconstroi com a taxa atual
+                # como melhor esforco.
+                #
+                # O teste era `comm <= 0`, e isso nao distingue "nao gravado"
+                # de "zero de verdade". Com o Parceiro Embaixador (comissao
+                # ZERO ate data fixa) o zero e o caso NORMAL, entao TODO
+                # repasse de Embaixador inventava 15% de comissao: o repasse
+                # de R$ 55,00 do Recanto aparecia como "bruto 64,71, comissao
+                # retida 9,71". O valor PAGO sempre esteve certo (e o `net`);
+                # o que mentia era o detalhamento mostrado no admin -- e agora
+                # tambem na planilha do contador, que e onde isso vira um
+                # numero de imposto. Conferido em 08/12/2026.
                 divisor = (Decimal("1") - commission_rate)
                 gross = (net / divisor).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 comm = (gross - net).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
             else:
+                comm = Decimal(str(bruta)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
                 gross = (net + comm).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
         else:
             # Entregador: modelo atual paga base + por km, sem "comissao"

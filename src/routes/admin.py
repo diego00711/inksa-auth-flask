@@ -1590,6 +1590,21 @@ def admin_reports_export():
             wr.writerow(["congelada na hora do pagamento. Quem amarra o pagamento e a coluna"])
             wr.writerow(["'referencia' (id da transferencia no provedor)."])
 
+            # ⚠️ AVISO QUE PRECISA ESTAR NO ARQUIVO, nao so na tela: quem le
+            # este CSV e o contador, e ele nao ve a tela.
+            antigos = [r for r in rows_rep
+                       if r.get("tipo") == "Loja"
+                       and float(r.get("comissao_retida") or 0) > 0]
+            if antigos:
+                wr.writerow([])
+                wr.writerow(["ATENCAO as colunas 'bruto' e 'comissao_retida' deste arquivo."])
+                wr.writerow(["Repasse criado ate 08/12/2026 gravou uma comissao RECONSTRUIDA a"])
+                wr.writerow(["15% quando a comissao real do pedido era ZERO (Parceiro"])
+                wr.writerow(["Embaixador). O 'valor_pago' SEMPRE esteve correto; o que estava"])
+                wr.writerow(["errado era so o detalhamento. Para esses repasses, considere"])
+                wr.writerow(["bruto = valor_pago e comissao_retida = 0,00."])
+                wr.writerow(["Linhas afetadas neste periodo", len(antigos)])
+
             fname = (f"inksa_repasses_pix_{date_from or 'inicio'}_a_{date_to or 'hoje'}.csv")
             return Response(
                 "﻿" + buf.getvalue(),
