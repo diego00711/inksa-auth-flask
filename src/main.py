@@ -89,7 +89,6 @@ try:
     from src.routes.challenges_routes import challenges_bp
     from src.routes.categories import categories_bp
     from src.routes.analytics import analytics_bp
-    from .routes.analytics_admin import analytics_admin_bp
     from src.routes.admin_logs import admin_logs_bp
     from src.routes.admin_users import admin_users_bp, legacy_admin_users_bp
     from src.routes.client import client_bp
@@ -360,7 +359,6 @@ app.register_blueprint(parceiro_api_bp, url_prefix='/api/parceiro/v1')
 app.register_blueprint(parceiro_credenciais_bp, url_prefix='/api/parceiro/credenciais')
 app.register_blueprint(categories_bp, url_prefix='/api/categories')
 app.register_blueprint(analytics_bp, url_prefix='/api/analytics')
-app.register_blueprint(analytics_admin_bp, url_prefix="/api/analytics")
 
 # Gamificação (apps) e Gamificação (Admin)
 app.register_blueprint(gamification_bp, url_prefix='/api/gamification')

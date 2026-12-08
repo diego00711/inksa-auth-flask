@@ -183,15 +183,47 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_
         "clientsGrowth": [],
     }
 
+    # ------------------------------------------------------------------
+    # A JANELA DO PERÍODO.
+    #
+    # ⚠️ Até 08/12/2026 o `date_from`/`date_to` só era usado na série de
+    # receita e na lista de pedidos. Os KPIs ignoravam o período inteiro:
+    # uns eram HOJE (`ordersToday`, `newClientsToday`), outros eram
+    # desde-sempre (receita, ticket, comissão, margem, cancelados). A tela
+    # de Relatórios mostrava "Pedidos no período: 0" ao lado de uma aba que
+    # dizia R$ 505,88 no MESMO período — o rótulo mentia, não a conta.
+    #
+    # Agora: COM from/to (é a tela de Relatórios) os KPIs são do período.
+    # SEM from/to (dashboard e painel de TV) nada muda — continua hoje pros
+    # contadores de hoje e all-time pro resto. Quem chamar sem data não
+    # percebe diferença nenhuma.
+    #
+    # `restaurantsPending`, `activeDeliverymen` e `ordersInProgress` NÃO
+    # entram aqui de propósito: são estado de AGORA, não acumulado de
+    # período. O front marca esses três com a etiqueta "agora".
+    # ------------------------------------------------------------------
+    tem_periodo = bool(date_from and date_to)
+    _JAN = ("(created_at AT TIME ZONE 'America/Sao_Paulo')::date BETWEEN %s AND %s"
+            if tem_periodo else "TRUE")
+    _JANP = (date_from, date_to) if tem_periodo else ()
+
     # KPIs
     payload["kpis"]["totalRevenue"] = _safe_float(_fetchval(
-        conn, f"SELECT COALESCE(SUM(total_amount),0) FROM {ORDERS_TABLE} WHERE status IN ('delivered','completed')", default=0.0))
+        conn, f"SELECT COALESCE(SUM(total_amount),0) FROM {ORDERS_TABLE} "
+              f"WHERE status IN ('delivered','completed') AND {_JAN}",
+        _JANP, default=0.0))
     payload["kpis"]["averageTicket"] = _safe_float(_fetchval(
-        conn, f"SELECT COALESCE(AVG(total_amount),0) FROM {ORDERS_TABLE} WHERE status IN ('delivered','completed')", default=0.0))
+        conn, f"SELECT COALESCE(AVG(total_amount),0) FROM {ORDERS_TABLE} "
+              f"WHERE status IN ('delivered','completed') AND {_JAN}",
+        _JANP, default=0.0))
     payload["kpis"]["ordersToday"] = _safe_int(_fetchval(
-        conn, f"SELECT COUNT(*)::int FROM {ORDERS_TABLE} WHERE {_HOJE_SP('created_at')}", default=0))
+        conn, f"SELECT COUNT(*)::int FROM {ORDERS_TABLE} WHERE "
+              + (_JAN if tem_periodo else _HOJE_SP('created_at')),
+        _JANP, default=0))
     payload["kpis"]["newClientsToday"] = _safe_int(_fetchval(
-        conn, f"SELECT COUNT(*)::int FROM {CLIENTS_TABLE} WHERE {_HOJE_SP('created_at')}", default=0))
+        conn, f"SELECT COUNT(*)::int FROM {CLIENTS_TABLE} WHERE "
+              + (_JAN if tem_periodo else _HOJE_SP('created_at')),
+        _JANP, default=0))
 
     # "Em andamento" = TODO estado em voo, não só o preparo.
     #
@@ -221,13 +253,23 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_
     # passa a contar como pedido em andamento. É de propósito — ele está mesmo
     # em voo e hoje não aparecia em lugar nenhum. A lista marca como TRAVADO
     # depois de 20 min, que é o sinal pra arquivar.
+    #
+    # "Em andamento" é sempre AGORA (é estado vivo, não acumulado), então
+    # fica fora da janela do período mesmo na tela de Relatórios.
+    # "Cancelados" é contagem de pedido, então segue o período quando tem um
+    # — e aí SEM o `archived_at IS NULL`: relatório de período não pode
+    # esconder pedido só porque alguém arquivou. No dashboard (sem período)
+    # continua escondendo, que é o comportamento que o Diego pediu em 02/12.
     row = _fetchrow(conn, f"""
         SELECT
-          SUM(CASE WHEN status = ANY(%s) THEN 1 ELSE 0 END)::int AS in_progress,
-          SUM(CASE WHEN status IN ('cancelled','canceled') THEN 1 ELSE 0 END)::int AS canceled
+          SUM(CASE WHEN status = ANY(%s) AND archived_at IS NULL
+                   THEN 1 ELSE 0 END)::int                            AS in_progress,
+          SUM(CASE WHEN status IN ('cancelled','canceled')
+                    AND ({'TRUE' if tem_periodo else 'archived_at IS NULL'})
+                    AND {_JAN}
+                   THEN 1 ELSE 0 END)::int                            AS canceled
         FROM {ORDERS_TABLE}
-       WHERE archived_at IS NULL
-    """, (list(EM_VOO),)) or {}
+    """, (list(EM_VOO), *_JANP)) or {}
     payload["kpis"]["ordersInProgress"] = _safe_int(row.get("in_progress"))
     payload["kpis"]["ordersCanceled"]   = _safe_int(row.get("canceled"))
 
@@ -248,24 +290,31 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_
         conn, f"SELECT COUNT(*)::int FROM {DELIVERY_TABLE} WHERE active IS TRUE", default=0))
 
     # Receita REAL da plataforma (comissão + margem de frete) sobre pedidos
-    # concluídos. Mesma janela dos demais KPIs (all-time), pra ficar coerente
-    # com "Receita Total" exibida ao lado. margem_frete pode ser negativa.
+    # concluídos. Mesma janela dos demais KPIs, pra ficar coerente com
+    # "Receita Total" exibida ao lado. margem_frete pode ser negativa.
     rev_row = _fetchrow(conn, f"""
         SELECT COALESCE(SUM(comissao_plataforma),0) AS commission,
                COALESCE(SUM(margem_frete),0)        AS margin
           FROM {ORDERS_TABLE}
-         WHERE status IN ('delivered','completed')
-    """) or {}
+         WHERE status IN ('delivered','completed') AND {_JAN}
+    """, _JANP) or {}
     _commission = _safe_float(rev_row.get("commission"))
     _margin = _safe_float(rev_row.get("margin"))
     payload["kpis"]["platformCommission"] = _commission
     payload["kpis"]["deliveryMargin"] = _margin
     payload["kpis"]["platformRevenue"] = round(_commission + _margin, 2)
 
-    # Série receita
+    # Série receita.
+    #
+    # `formatted_date` sai 'DD/MM' porque é o rótulo do eixo X do gráfico do
+    # dashboard. ⚠️ NÃO é data: quem fizer `new Date("01/12")` no front ganha
+    # 12 de JANEIRO de 2001, que foi o que a tabela da aba Receita mostrou
+    # até 08/12/2026. Por isso vai junto o `dia` em ISO — quem precisa de
+    # data usa esse, quem precisa de rótulo usa o outro.
     if date_from and date_to:
         chart_rows = _fetchall(conn, f"""
-            SELECT to_char(d::date,'DD/MM') AS formatted_date,
+            SELECT to_char(d::date,'DD/MM')     AS formatted_date,
+                   to_char(d::date,'YYYY-MM-DD') AS dia,
                    COALESCE(SUM(o.total_amount),0) AS daily_revenue,
                    (SELECT COUNT(*) FROM {CLIENTS_TABLE} c
                      WHERE (c.created_at AT TIME ZONE 'America/Sao_Paulo')::date <= d::date)::int AS total_clients
@@ -283,7 +332,8 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_
               SELECT generate_series(d0 - INTERVAL '6 day', d0, INTERVAL '1 day')::date AS d
                 FROM hoje
             )
-            SELECT to_char(d,'DD/MM') AS formatted_date,
+            SELECT to_char(d,'DD/MM')     AS formatted_date,
+                   to_char(d,'YYYY-MM-DD') AS dia,
                    COALESCE((
                      SELECT SUM(o.total_amount)
                        FROM {ORDERS_TABLE} o
@@ -300,10 +350,14 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_
     payload["chartData"] = chart_rows
 
     # Recentes
-    # Arquivado não aparece: o painel é a vista operacional. O financeiro e os
-    # relatórios NÃO passam por aqui — eles filtram por status='delivered' e
-    # contam o pedido arquivado do mesmo jeito, de propósito.
-    params, where = [], ["o.archived_at IS NULL"]
+    # Arquivado não aparece no PAINEL: ali a vista é operacional.
+    #
+    # ⚠️ Mas a aba "Transações" da tela de Relatórios lê esta mesma lista, e
+    # ali esconder arquivado fazia a tela discordar da planilha do contador
+    # (o export CSV sempre contou o arquivado). Arquivar é "tira da minha
+    # frente", não "não aconteceu". Então: COM período (relatório) o
+    # arquivado entra; SEM período (dashboard, TV) continua escondido.
+    params, where = [], ([] if tem_periodo else ["o.archived_at IS NULL"])
     if date_from:
         where.append("(o.created_at AT TIME ZONE 'America/Sao_Paulo')::date >= %s"); params.append(date_from)
     if date_to:
@@ -1326,20 +1380,25 @@ def admin_overview():
     /metrics, /revenue-series e /transactions montam o MESMO payload cada um
     por sua conta — o conjunto inteiro de queries rodava 3x por carregamento.
 
-    ATENÇÃO ao mexer aqui: existe um `analytics_admin.py` com uma cópia
-    paralela destas rotas, mas ele é registrado em **/api/analytics**, não em
-    /api/admin. O front do admin fala com ESTE arquivo.
+    Existia um `analytics_admin.py` com uma cópia paralela destas rotas em
+    /api/analytics, sem nenhum chamador — apagado em 08/12/2026. Cópia
+    paralela de query de DINHEIRO é armadilha: a regra muda num lado só.
     """
     if request.method == "OPTIONS":
         return jsonify({}), 204
     date_from = request.args.get("from")
     date_to   = request.args.get("to")
     limit     = int(request.args.get("limit", 20))
+    # `operacao=0`: a tela de Relatórios usa esta rota pra pegar KPIs, série e
+    # lista num round-trip só, mas não mostra o bloco de pendências. Sem isso
+    # ela pagaria por uma query que não desenha em lugar nenhum.
+    quer_operacao = (request.args.get("operacao") or "1") != "0"
     conn = get_db_connection()
     if not conn:
         return jsonify({"status": "error", "message": "DB connection error"}), 500
     try:
-        p = _build_dashboard_payload(conn, date_from, date_to, limit, with_operacao=True)
+        p = _build_dashboard_payload(conn, date_from, date_to, limit,
+                                     with_operacao=quer_operacao)
         return jsonify({"status": "success", "data": {
             "kpis": p["kpis"],
             "chartData": p["chartData"],
@@ -1591,7 +1650,8 @@ def admin_reports_export():
 
         writer.writerow([])
         writer.writerow(["RESUMO DO PERIODO", f"{date_from or 'inicio'} a {date_to or 'hoje'}"])
-        writer.writerow(["Pedidos considerados", len(rows) if scope == "orders" else _soma("pedidos")])
+        writer.writerow(["Pedidos considerados",
+                         len(rows) if scope == "orders" else int(_soma("pedidos"))])
         writer.writerow(["Cancelados incluidos?", "SIM" if incluir_cancelados else "NAO"])
         writer.writerow([])
         writer.writerow(["RECEITA DA INKSA (e so isto)"])
@@ -1620,7 +1680,7 @@ def admin_reports_export():
         sufixo = "resumo_parceiro" if scope == "resumo" else "pedidos"
         fname = f"inksa_{sufixo}_{date_from or 'inicio'}_a_{date_to or 'hoje'}.csv"
         return Response(
-            "" + buf.getvalue(),  # BOM: Excel pt-BR abre os acentos certos
+            "﻿" + buf.getvalue(),  # BOM: Excel pt-BR abre os acentos certos
             mimetype="text/csv; charset=utf-8",
             headers={"Content-Disposition": f"attachment; filename={fname}"},
         )
