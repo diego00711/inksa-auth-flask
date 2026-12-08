@@ -306,30 +306,61 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10,
     #
     # NEGATIVO = a plataforma bancou a diferença e isso não tem coluna no
     # pedido: desconto do Clube (o nível Prata dá 2% do subtotal), cupom da
-    # plataforma, frete grátis de indicação. Foi o caso do #1037 em 07/12 —
-    # R$ 1,72 de Clube que não aparecia em relatório nenhum, então o painel
-    # dizia que a Inksa ganhou R$ 0,16 num pedido em que ela perdeu R$ 1,56.
+    # plataforma, frete grátis de indicação. Dois casos reais: o #1001
+    # (frete grátis de indicação, −R$ 5,00) e o #1037 (Clube, −R$ 1,72).
+    # Esse valor É custo da plataforma e por isso entra no platformNet.
     #
-    # POSITIVO = pedido com split incompleto (os de teste antigos somam
-    # +R$ 19,28 all-time). Por isso ele NÃO entra no platformRevenue: seria
-    # trocar um número errado por outro. Fica como linha própria, à vista.
+    # ⚠️ SÓ ENTRA NA CONTA O PEDIDO QUE TEVE RATEIO (`tem_rateio`). Pedido
+    # com as QUATRO colunas zeradas não tem rateio nenhum pra comparar — e
+    # o caso real não é bug, é dinheiro que nunca passou pela Inksa:
+    # #1027, Ka lanches, R$ 26,00 em espécie numa ENTREGA PRÓPRIA. A loja
+    # entregou e recebeu na mão. Somar isso dava "+R$ 19,28 não atribuído"
+    # all-time, e subtrair esse número da receita teria INVENTADO
+    # R$ 19,28 de faturamento. Agora esse pedido sai da conta de dinheiro e
+    # vira contagem à parte (platformNoSplit*), à vista e sem virar receita.
+    #
+    # ⛔ A cura ERRADA seria "preencher o rateio que falta no #1027": o
+    # filtro do motor de repasses aceita `pending_cash` de propósito (ver
+    # payout_processor._get_eligible_orders), então gravar
+    # valor_repassado_restaurante ali faria a Inksa mandar um PIX de R$ 26
+    # pra uma loja que já está com os R$ 26 em caixa.
     rev_row = _fetchrow(conn, f"""
         SELECT COALESCE(SUM(comissao_plataforma),0) AS commission,
                COALESCE(SUM(margem_frete),0)        AS margin,
-               COALESCE(SUM(total_amount),0)
-                 - COALESCE(SUM(comissao_plataforma),0)
-                 - COALESCE(SUM(margem_frete),0)
-                 - COALESCE(SUM(valor_repassado_restaurante),0)
-                 - COALESCE(SUM(valor_repassado_entregador),0) AS unassigned
-          FROM {ORDERS_TABLE}
-         WHERE status IN ('delivered','completed') AND {_JAN}
+               COALESCE(SUM(CASE WHEN tem_rateio THEN
+                     total_amount
+                     - COALESCE(comissao_plataforma,0)
+                     - COALESCE(margem_frete,0)
+                     - COALESCE(valor_repassado_restaurante,0)
+                     - COALESCE(valor_repassado_entregador,0)
+                   ELSE 0 END),0)                   AS unassigned,
+               COUNT(*) FILTER (WHERE NOT tem_rateio)::int AS no_split_count,
+               COALESCE(SUM(CASE WHEN tem_rateio THEN 0
+                                 ELSE total_amount END),0) AS no_split_amount
+          FROM (
+            SELECT total_amount, comissao_plataforma, margem_frete,
+                   valor_repassado_restaurante, valor_repassado_entregador,
+                   (COALESCE(comissao_plataforma,0) <> 0
+                    OR COALESCE(margem_frete,0) <> 0
+                    OR COALESCE(valor_repassado_restaurante,0) <> 0
+                    OR COALESCE(valor_repassado_entregador,0) <> 0) AS tem_rateio
+              FROM {ORDERS_TABLE}
+             WHERE status IN ('delivered','completed') AND {_JAN}
+          ) t
     """, _JANP) or {}
     _commission = _safe_float(rev_row.get("commission"))
     _margin = _safe_float(rev_row.get("margin"))
+    _unassigned = round(_safe_float(rev_row.get("unassigned")), 2)
     payload["kpis"]["platformCommission"] = _commission
     payload["kpis"]["deliveryMargin"] = _margin
+    # platformRevenue segue sendo o BRUTO (comissão + margem) — é o que o
+    # contador usa e o que a tela de Relatórios já mostra. O líquido vai
+    # separado em platformNet, pra ninguém ter que refazer a conta no front.
     payload["kpis"]["platformRevenue"] = round(_commission + _margin, 2)
-    payload["kpis"]["platformUnassigned"] = round(_safe_float(rev_row.get("unassigned")), 2)
+    payload["kpis"]["platformUnassigned"] = _unassigned
+    payload["kpis"]["platformNet"] = round(_commission + _margin + _unassigned, 2)
+    payload["kpis"]["platformNoSplitCount"] = _safe_int(rev_row.get("no_split_count"), default=0)
+    payload["kpis"]["platformNoSplitAmount"] = round(_safe_float(rev_row.get("no_split_amount")), 2)
 
     # Série receita.
     #
