@@ -499,6 +499,10 @@ def mark_payout_paid(payout_id):
                    SET status = 'paid',
                        payment_method = %s,
                        payment_ref = %s,
+                       -- COALESCE: se por algum motivo ja tiver data, a
+                       -- primeira vale. Marcar pago duas vezes nao reescreve
+                       -- a data do pagamento que de fato aconteceu.
+                       payment_date = COALESCE(payment_date, NOW()),
                        updated_at = NOW()
                  WHERE id = %s
                  RETURNING *
@@ -711,7 +715,9 @@ def auto_pay_payout(payout_id):
                     """
                     UPDATE payouts
                        SET status = 'paid', payment_method = 'pix',
-                           payment_ref = %s, updated_at = NOW()
+                           payment_ref = %s,
+                           payment_date = COALESCE(payment_date, NOW()),
+                           updated_at = NOW()
                      WHERE id = %s
                      RETURNING *
                     """,

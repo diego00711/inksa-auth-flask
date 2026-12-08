@@ -1482,8 +1482,11 @@ def admin_reports_export():
     date_to = request.args.get("to")
     # 'orders' = uma linha por pedido. 'resumo' = uma linha por parceiro no
     # período, que é o formato que o contador usa pra conferir NFS-e.
+    # 'repasses' = uma linha por PIX enviado, com chave e documento de quem
+    # recebeu. Pedido e repasse sao documentos contabeis diferentes: o pedido
+    # diz o que foi vendido, o repasse diz pra ONDE o dinheiro saiu.
     scope = (request.args.get("scope") or "orders").lower()
-    if scope not in ("orders", "resumo"):
+    if scope not in ("orders", "resumo", "repasses"):
         scope = "orders"
     # ⚠️ PEDIDO CANCELADO FICAVA NO CSV com o valor cheio. Quem abre a planilha
     # sem ler status por status soma receita que nunca existiu — e é um número
@@ -1495,6 +1498,105 @@ def admin_reports_export():
     if not conn:
         return jsonify({"status": "error", "message": "DB connection error"}), 500
     try:
+        # ------------------------------------------------------------------
+        # SCOPE 'repasses' — uma linha por PIX, com chave e documento.
+        #
+        # Sai antes do resto porque é outro documento: as outras duas planilhas
+        # partem do PEDIDO (o que foi vendido), esta parte do REPASSE (pra onde
+        # o dinheiro saiu). O rodapé de receita não se aplica.
+        #
+        # ⚠️ A chave PIX e o documento vêm do PERFIL, ou seja, é o cadastro de
+        # HOJE — não uma cópia congelada no momento do pagamento. Se o parceiro
+        # trocar a chave, a planilha de um repasse antigo passa a mostrar a
+        # chave nova. Quem amarra o pagamento de verdade é a `referencia` (o id
+        # da transferência no Asaas). Está escrito no rodapé do arquivo.
+        #
+        # ⚠️ `restaurant_profiles.cnpj` está VAZIO em todas as lojas. Por isso
+        # o documento cai pra chave PIX quando o tipo dela é CNPJ ou CPF — que
+        # é o caso de todas as lojas hoje.
+        if scope == "repasses":
+            w_rep, p_rep = ["p.archived_at IS NULL"], []
+            if date_from:
+                w_rep.append("(COALESCE(p.payment_date, p.updated_at, p.created_at) "
+                             "AT TIME ZONE 'America/Sao_Paulo')::date >= %s")
+                p_rep.append(date_from)
+            if date_to:
+                w_rep.append("(COALESCE(p.payment_date, p.updated_at, p.created_at) "
+                             "AT TIME ZONE 'America/Sao_Paulo')::date <= %s")
+                p_rep.append(date_to)
+
+            rows_rep = _fetchall(conn, f"""
+                SELECT to_char(COALESCE(p.payment_date, p.updated_at, p.created_at)
+                               AT TIME ZONE 'America/Sao_Paulo', 'DD/MM/YYYY HH24:MI') AS data,
+                       CASE p.partner_type WHEN 'restaurant' THEN 'Loja'
+                                           WHEN 'delivery'   THEN 'Entregador'
+                                           ELSE p.partner_type END                     AS tipo,
+                       COALESCE(rp.restaurant_name,
+                                NULLIF(TRIM(COALESCE(dp.first_name,'') || ' ' ||
+                                            COALESCE(dp.last_name,'')), ''), '')       AS recebedor,
+                       COALESCE(NULLIF(rp.cnpj,''), NULLIF(dp.cpf,''),
+                                CASE WHEN COALESCE(rp.pix_key_type, dp.pix_key_type)
+                                          IN ('CNPJ','CPF')
+                                     THEN COALESCE(rp.pix_key, dp.pix_key) END, '')    AS documento,
+                       COALESCE(rp.pix_key, dp.pix_key, '')                            AS chave_pix,
+                       COALESCE(rp.pix_key_type, dp.pix_key_type, '')                  AS tipo_chave,
+                       p.status,
+                       COALESCE(p.payment_method, p.method, '')                        AS metodo,
+                       COALESCE(p.payment_ref, p.external_ref, '')                     AS referencia,
+                       COALESCE(p.total_gross, 0)                                      AS bruto,
+                       COALESCE(p.commission_fee, 0)                                   AS comissao_retida,
+                       COALESCE(p.cash_debt_deducted, 0)                               AS abatido_dinheiro,
+                       COALESCE(p.amount, 0)                                           AS valor_pago,
+                       to_char(p.period_start AT TIME ZONE 'America/Sao_Paulo', 'DD/MM/YYYY') AS periodo_de,
+                       to_char(p.period_end   AT TIME ZONE 'America/Sao_Paulo', 'DD/MM/YYYY') AS periodo_ate
+                  FROM payouts p
+                  LEFT JOIN restaurant_profiles rp
+                         ON rp.id = p.partner_id AND p.partner_type = 'restaurant'
+                  LEFT JOIN delivery_profiles dp
+                         ON dp.id = p.partner_id AND p.partner_type = 'delivery'
+                 WHERE {" AND ".join(w_rep)}
+                 ORDER BY COALESCE(p.payment_date, p.updated_at, p.created_at)
+            """, tuple(p_rep))
+
+            cab = ["data", "tipo", "recebedor", "documento", "chave_pix", "tipo_chave",
+                   "status", "metodo", "referencia", "bruto", "comissao_retida",
+                   "abatido_dinheiro", "valor_pago", "periodo_de", "periodo_ate"]
+            dinheiro = {"bruto", "comissao_retida", "abatido_dinheiro", "valor_pago"}
+
+            def _br_rep(v):
+                return f"{float(v or 0):.2f}".replace(".", ",")
+
+            buf = io.StringIO()
+            wr = csv.writer(buf, delimiter=";", lineterminator="\r\n")
+            wr.writerow(cab)
+            for r in rows_rep:
+                wr.writerow([(_br_rep(r.get(h)) if h in dinheiro else (r.get(h) or ""))
+                             for h in cab])
+
+            pagos = [r for r in rows_rep if (r.get("status") or "") == "paid"]
+            tot_pago = sum(float(r.get("valor_pago") or 0) for r in pagos)
+            tot_aberto = sum(float(r.get("valor_pago") or 0) for r in rows_rep
+                             if (r.get("status") or "") in ("pending", "pending_transfer"))
+
+            wr.writerow([])
+            wr.writerow(["RESUMO DOS REPASSES", f"{date_from or 'inicio'} a {date_to or 'hoje'}"])
+            wr.writerow(["Repasses PAGOS", len(pagos), _br_rep(tot_pago)])
+            wr.writerow(["Ainda EM ABERTO", len(rows_rep) - len(pagos), _br_rep(tot_aberto)])
+            wr.writerow([])
+            wr.writerow(["Isto NAO e despesa da Inksa: e repasse de dinheiro de terceiros"])
+            wr.writerow(["que passou pela plataforma. A despesa/receita esta na outra planilha."])
+            wr.writerow([])
+            wr.writerow(["A chave PIX e o documento vem do CADASTRO DE HOJE, nao de uma copia"])
+            wr.writerow(["congelada na hora do pagamento. Quem amarra o pagamento e a coluna"])
+            wr.writerow(["'referencia' (id da transferencia no provedor)."])
+
+            fname = (f"inksa_repasses_pix_{date_from or 'inicio'}_a_{date_to or 'hoje'}.csv")
+            return Response(
+                "﻿" + buf.getvalue(),
+                mimetype="text/csv; charset=utf-8",
+                headers={"Content-Disposition": f"attachment; filename={fname}"},
+            )
+
         where, params = ["1=1"], []
         if date_from:
             where.append("(o.created_at AT TIME ZONE 'America/Sao_Paulo')::date >= %s")
@@ -1525,7 +1627,13 @@ def admin_reports_export():
         if scope == "resumo":
             rows = _fetchall(conn, f"""
                 SELECT COALESCE(rp.restaurant_name, '(sem parceiro)')          AS restaurante,
-                       COALESCE(rp.cnpj, '')                                   AS cnpj,
+                       -- rp.cnpj esta VAZIO em todas as lojas; quando a chave
+                       -- PIX e CNPJ/CPF ela serve de documento.
+                       COALESCE(NULLIF(rp.cnpj, ''),
+                                CASE WHEN rp.pix_key_type IN ('CNPJ','CPF')
+                                     THEN rp.pix_key END, '')                  AS cnpj,
+                       COALESCE(rp.pix_key, '')                                AS chave_pix,
+                       COALESCE(rp.pix_key_type, '')                           AS tipo_chave,
                        {tipo_sql}                                              AS tipo_transacao,
                        COUNT(*)::int                                           AS pedidos,
                        SUM(COALESCE(o.total_amount, 0))                        AS total_transacionado,
@@ -1537,10 +1645,11 @@ def admin_reports_export():
                   FROM {ORDERS_TABLE} o
                   LEFT JOIN {RESTAURANTS_TABLE} rp ON rp.id = o.restaurant_id
                  WHERE {" AND ".join(where)}
-                 GROUP BY 1, 2, 3
-                 ORDER BY 1, 3
+                 GROUP BY 1, 2, 3, 4, 5
+                 ORDER BY 1, 5
             """, tuple(params))
-            headers = ["restaurante", "cnpj", "tipo_transacao", "pedidos",
+            headers = ["restaurante", "cnpj", "chave_pix", "tipo_chave",
+                       "tipo_transacao", "pedidos",
                        "total_transacionado", "frete", "comissao_inksa",
                        "margem_frete_inksa", "repasse_restaurante", "repasse_entregador"]
             money_cols = {"total_transacionado", "frete", "comissao_inksa",
@@ -1559,7 +1668,11 @@ def admin_reports_export():
             # (cash_debt). Somar isso com o repasse seria contar duas vezes.
             rows_entregador = _fetchall(conn, f"""
                 SELECT TRIM(COALESCE(dp.first_name,'') || ' ' || COALESCE(dp.last_name,'')) AS entregador,
-                       COALESCE(dp.cpf, '')                                    AS cpf,
+                       COALESCE(NULLIF(dp.cpf, ''),
+                                CASE WHEN dp.pix_key_type IN ('CNPJ','CPF')
+                                     THEN dp.pix_key END, '')                  AS cpf,
+                       COALESCE(dp.pix_key, '')                                AS chave_pix,
+                       COALESCE(dp.pix_key_type, '')                           AS tipo_chave,
                        COUNT(*)::int                                           AS entregas,
                        SUM(CASE WHEN {tipo_sql} = 'ONLINE'
                                 THEN COALESCE(o.valor_repassado_entregador, 0)
@@ -1570,7 +1683,7 @@ def admin_reports_export():
                   FROM {ORDERS_TABLE} o
                   JOIN {DELIVERY_TABLE} dp ON dp.id = o.delivery_id
                  WHERE {" AND ".join(where)}
-                 GROUP BY 1, 2
+                 GROUP BY 1, 2, 3, 4
                  ORDER BY 1
             """, tuple(params))
         else:
@@ -1636,7 +1749,8 @@ def admin_reports_export():
         if rows_entregador:
             writer.writerow([])
             writer.writerow(["POR ENTREGADOR (autonomo) — repasse no periodo"])
-            cab_e = ["entregador", "cpf", "entregas", "repasse_online", "recebido_em_dinheiro"]
+            cab_e = ["entregador", "cpf", "chave_pix", "tipo_chave", "entregas",
+                     "repasse_online", "recebido_em_dinheiro"]
             writer.writerow(cab_e)
             for r in rows_entregador:
                 writer.writerow([
@@ -1644,7 +1758,7 @@ def admin_reports_export():
                      else r.get(h, ""))
                     for h in cab_e
                 ])
-            writer.writerow(["", "", "",
+            writer.writerow(["", "", "", "", "",
                              "o que a Inksa PAGOU",
                              "o que ele pegou na mao (vira divida dele)"])
 
@@ -1714,7 +1828,8 @@ def admin_reports_export():
         writer.writerow(["ATENCAO: o valor transacionado NAO e faturamento da Inksa."])
         writer.writerow(["A receita a declarar e a comissao + a margem do frete."])
 
-        sufixo = "resumo_parceiro" if scope == "resumo" else "pedidos"
+        sufixo = {"resumo": "resumo_parceiro",
+                  "repasses": "repasses_pix"}.get(scope, "pedidos")
         fname = f"inksa_{sufixo}_{date_from or 'inicio'}_a_{date_to or 'hoje'}.csv"
         return Response(
             "﻿" + buf.getvalue(),  # BOM: Excel pt-BR abre os acentos certos
