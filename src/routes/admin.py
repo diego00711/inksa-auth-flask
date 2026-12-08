@@ -292,9 +292,28 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_
     # Receita REAL da plataforma (comissão + margem de frete) sobre pedidos
     # concluídos. Mesma janela dos demais KPIs, pra ficar coerente com
     # "Receita Total" exibida ao lado. margem_frete pode ser negativa.
+    #
+    # `unassigned` = o que o cliente pagou MENOS tudo que foi atribuído a
+    # alguém (loja + entregador + comissão + margem). Vem de graça na mesma
+    # query, sem round-trip novo.
+    #
+    # NEGATIVO = a plataforma bancou a diferença e isso não tem coluna no
+    # pedido: desconto do Clube (o nível Prata dá 2% do subtotal), cupom da
+    # plataforma, frete grátis de indicação. Foi o caso do #1037 em 07/12 —
+    # R$ 1,72 de Clube que não aparecia em relatório nenhum, então o painel
+    # dizia que a Inksa ganhou R$ 0,16 num pedido em que ela perdeu R$ 1,56.
+    #
+    # POSITIVO = pedido com split incompleto (os de teste antigos somam
+    # +R$ 19,28 all-time). Por isso ele NÃO entra no platformRevenue: seria
+    # trocar um número errado por outro. Fica como linha própria, à vista.
     rev_row = _fetchrow(conn, f"""
         SELECT COALESCE(SUM(comissao_plataforma),0) AS commission,
-               COALESCE(SUM(margem_frete),0)        AS margin
+               COALESCE(SUM(margem_frete),0)        AS margin,
+               COALESCE(SUM(total_amount),0)
+                 - COALESCE(SUM(comissao_plataforma),0)
+                 - COALESCE(SUM(margem_frete),0)
+                 - COALESCE(SUM(valor_repassado_restaurante),0)
+                 - COALESCE(SUM(valor_repassado_entregador),0) AS unassigned
           FROM {ORDERS_TABLE}
          WHERE status IN ('delivered','completed') AND {_JAN}
     """, _JANP) or {}
@@ -303,6 +322,7 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10, with_
     payload["kpis"]["platformCommission"] = _commission
     payload["kpis"]["deliveryMargin"] = _margin
     payload["kpis"]["platformRevenue"] = round(_commission + _margin, 2)
+    payload["kpis"]["platformUnassigned"] = round(_safe_float(rev_row.get("unassigned")), 2)
 
     # Série receita.
     #
@@ -1654,10 +1674,27 @@ def admin_reports_export():
                          len(rows) if scope == "orders" else int(_soma("pedidos"))])
         writer.writerow(["Cancelados incluidos?", "SIM" if incluir_cancelados else "NAO"])
         writer.writerow([])
+        # DIFERENCA NAO ATRIBUIDA.
+        #
+        # O que o cliente pagou menos tudo que foi atribuido a alguem. Se der
+        # NEGATIVO, a plataforma bancou a diferenca e nao existe coluna no
+        # pedido pra isso: desconto do Clube (nivel Prata = 2% do subtotal),
+        # cupom da plataforma, frete gratis de indicacao. Sem esta linha o
+        # contador soma comissao + margem e acha que foi o que sobrou.
+        nao_atribuido = round(transacionado - (comissao + margem + rep_rest + rep_entr), 2)
+
         writer.writerow(["RECEITA DA INKSA (e so isto)"])
         writer.writerow(["  Comissao da plataforma", _br(comissao)])
         writer.writerow(["  Margem do frete", _br(margem)])
         writer.writerow(["  TOTAL DE RECEITA", _br(comissao + margem)])
+        if abs(nao_atribuido) >= 0.01:
+            writer.writerow([])
+            writer.writerow(["  Diferenca nao atribuida", _br(nao_atribuido)])
+            writer.writerow(["  Negativo = a plataforma bancou (desconto do Clube, cupom da"])
+            writer.writerow(["  plataforma, frete gratis de indicacao). Isso NAO tem coluna no"])
+            writer.writerow(["  pedido: sai da conta 'o que o cliente pagou' menos a soma dos"])
+            writer.writerow(["  repasses. Positivo = pedido com split incompleto, conferir."])
+            writer.writerow(["  RESULTADO REAL DO PERIODO", _br(comissao + margem + nao_atribuido)])
         writer.writerow([])
         writer.writerow(["REPASSE A TERCEIROS (nao e receita da Inksa)"])
         writer.writerow(["  Repassado aos restaurantes", _br(rep_rest)])
