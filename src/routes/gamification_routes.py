@@ -1269,12 +1269,42 @@ def award_completion_points(user_id: str, user_type: str, order_id: str = None) 
     if user_type not in ("client", "delivery", "restaurant"):
         return False
 
-    ok, _ = award_points_for_action(
+    ok, payload = award_points_for_action(
         user_id=user_id,
         action_key=f"order_delivered_{user_type}",
         order_id=order_id,
         description=f"Pedido entregue — {user_type}",
     )
+
+    # ---- Desafios (08/12/2026) -------------------------------------------
+    # A rota POST /api/challenges/progress existia desde sempre e NUNCA teve
+    # chamador: as telas de Desafios mostravam a barra parada em 0%. Este e'
+    # o gancho que faltava, e ele mora aqui de proposito — `orders.py` chama
+    # award_completion_points uma unica vez por papel (cliente, entregador,
+    # loja), entao pendurar aqui cobre os tres sem abrir um segundo caminho
+    # de pedido para alguem esquecer depois.
+    #
+    # 🔑 O CADEADO CONTRA CONTAR DUAS VEZES E' O `payload`, nao a funcao de
+    # desafios. `_add_points_event` so' devolve "total_points" quando CONSEGUIU
+    # inserir em xp_events, que tem unique (event_type, order_id). Se o
+    # /complete rodar de novo no mesmo pedido, vem "evento_ja_processado" e o
+    # progresso nao anda. Se a regra de pontos estiver desligada no admin, vem
+    # "regra_inativa_ou_ausente" — e ai o desafio tambem nao anda, porque sem o
+    # xp_event nao existe quem garanta a unicidade. Isso e' deliberado:
+    # preferir nao pontuar a pontuar duas vezes.
+    if ok and isinstance(payload, dict) and "total_points" in payload:
+        try:
+            from .challenges_routes import advance_challenges
+            advance_challenges(
+                user_id=str(user_id),
+                user_type=user_type,
+                goal_type="orders_count",
+                increment=1,
+            )
+        except Exception:
+            current_app.logger.exception(
+                "gamification: falha ao avancar desafios (silencioso)")
+
     return ok
 
 

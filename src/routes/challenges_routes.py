@@ -385,3 +385,127 @@ def get_user_challenges(user_id):
                 conn.close()
             except Exception:
                 pass
+
+
+# ---------- Helper publico: avanca desafios a partir de um evento real ----------
+
+def advance_challenges(user_id: str, user_type: str, goal_type: str = "orders_count",
+                       increment: int = 1) -> int:
+    """Avanca o progresso do usuario em TODOS os desafios ativos que casam com
+    o tipo de usuario e o `goal_type`. Devolve quantos desafios foram CONCLUIDOS
+    nesta chamada.
+
+    Esta funcao existe porque a rota POST /progress nunca teve chamador: as
+    tabelas podiam existir e a barra ficaria parada em 0% para sempre. Quem
+    chama agora e' `award_completion_points` (gamification_routes), que ja' e'
+    o ponto unico por onde todo pedido entregue passa, para cliente, entregador
+    e loja.
+
+    ⚠️ IDEMPOTENCIA NAO MORA AQUI. Chamar isto duas vezes para o mesmo pedido
+    conta duas vezes. Quem segura e' o chamador: `_add_points_event` so' deixa
+    passar quando conseguiu inserir em `xp_events`, que tem unique
+    (event_type, order_id). Se algum dia alguem chamar esta funcao de outro
+    lugar, precisa levar o proprio cadeado junto.
+
+    Silenciosa de proposito: qualquer erro vira log e `0`. Ela roda dentro do
+    /complete de um pedido — derrubar a entrega de comida de verdade por causa
+    de uma barrinha de progresso seria uma troca pessima.
+    """
+    if user_type not in _PROFILE_TABLE_BY_TYPE:
+        return 0
+    try:
+        increment = int(increment)
+    except (TypeError, ValueError):
+        return 0
+    if increment <= 0 or not user_id:
+        return 0
+
+    concluidos = 0
+    conn = None
+    try:
+        conn = _db()
+        with conn:
+            with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+                exists = _tables_exist(cur, "challenges", "user_challenges")
+                if not exists["challenges"] or not exists["user_challenges"]:
+                    return 0
+
+                cur.execute("""
+                    SELECT id, name, goal_target, reward_points
+                      FROM public.challenges
+                     WHERE is_active = TRUE
+                       AND goal_type = %s
+                       AND (start_date IS NULL OR start_date <= NOW())
+                       AND (end_date   IS NULL OR end_date   >= NOW())
+                       AND (target_user_type = %s OR target_user_type = 'all')
+                """, (goal_type, user_type))
+                desafios = [dict(r) for r in cur.fetchall()]
+                if not desafios:
+                    return 0
+
+                for ch in desafios:
+                    goal_target = int(ch["goal_target"] or 0)
+                    if goal_target <= 0:
+                        continue
+                    reward_points = int(ch["reward_points"] or 0)
+
+                    cur.execute("""
+                        INSERT INTO public.user_challenges
+                            (id, user_id, challenge_id, current_progress, is_completed, started_at)
+                        VALUES (gen_random_uuid(), %s, %s, %s, FALSE, NOW())
+                        ON CONFLICT (user_id, challenge_id) DO UPDATE SET
+                            current_progress = LEAST(
+                                public.user_challenges.current_progress + EXCLUDED.current_progress,
+                                %s),
+                            updated_at = NOW()
+                        WHERE NOT public.user_challenges.is_completed
+                        RETURNING current_progress, is_completed
+                    """, (user_id, ch["id"], increment, goal_target))
+
+                    row = cur.fetchone()
+                    if row is None:
+                        # Ja estava concluido: o WHERE do DO UPDATE barrou. Segue.
+                        continue
+
+                    if int(row["current_progress"]) < goal_target or bool(row["is_completed"]):
+                        continue
+
+                    cur.execute("""
+                        UPDATE public.user_challenges
+                           SET is_completed = TRUE, completed_at = NOW()
+                         WHERE user_id = %s AND challenge_id = %s
+                           AND NOT is_completed
+                        RETURNING id
+                    """, (user_id, ch["id"]))
+                    if cur.fetchone() is None:
+                        continue
+
+                    concluidos += 1
+
+                    if reward_points > 0:
+                        cur.execute("""
+                            INSERT INTO public.user_points (user_id, total_points, last_updated)
+                            VALUES (%s, %s, NOW())
+                            ON CONFLICT (user_id) DO UPDATE
+                              SET total_points = public.user_points.total_points + EXCLUDED.total_points,
+                                  last_updated = NOW()
+                        """, (user_id, reward_points))
+
+                        if _tables_exist(cur, "points_history").get("points_history"):
+                            cur.execute("""
+                                INSERT INTO public.points_history
+                                    (id, user_id, points_earned, points_type, description)
+                                VALUES (gen_random_uuid(), %s, %s, 'challenge_completed', %s)
+                            """, (user_id, reward_points,
+                                  "Desafio concluido: %s" % (ch["name"] or "")))
+
+        return concluidos
+    except Exception:
+        logger.exception("challenges.advance_challenges falhou (silencioso)")
+        return 0
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
