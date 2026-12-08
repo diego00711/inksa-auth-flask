@@ -249,6 +249,14 @@ def _get_eligible_orders(conn, partner_type: str, partner_id: str, period_start,
         # entregador NUNCA nascia (nem no manual, nem no job das 6h). O
         # dedup correto e POR TIPO já existe: {payout_col} IS NULL
         # (restaurant_payout_id / delivery_payout_id são colunas separadas).
+        # ⛔ NAO escreva o sinal de porcentagem dentro da string de SQL
+        # abaixo, nem em comentario "--". psycopg2 formata a query com
+        # `query % params`: um sinal solto estoura com "unsupported format
+        # character" e derruba TODO o ciclo de repasses, inclusive o job das
+        # 6h. Aconteceu em 08/12/2026 — um comentario que dizia "fallback de
+        # 15 por cento" com o sinal no lugar das palavras deixou o repasse
+        # fora do ar por 4 horas, e o erro na tela era so "Erro interno".
+        # Se precisar MESMO do sinal, dobre: dois sinais viram um.
         cur.execute(
             f"""
             SELECT id,
@@ -265,8 +273,8 @@ def _get_eligible_orders(conn, partner_type: str, partner_id: str, period_start,
                    -- "pedido velho, de antes da coluna existir" e o 0
                    -- significa "comissao zero de verdade" (Embaixador).
                    -- Zerar o NULL apagava a diferenca entre os dois, e
-                   -- _calculate_amounts caia no fallback de 15% em todo
-                   -- repasse de Embaixador. Ver o comentario de la.
+                   -- _calculate_amounts caia no fallback da taxa cheia em
+                   -- todo repasse de Embaixador. Ver o comentario de la.
                    comissao_plataforma            AS comissao_historica
             FROM orders
             WHERE {partner_col} = %s
