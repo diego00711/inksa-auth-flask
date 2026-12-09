@@ -300,6 +300,46 @@ ADDRESS_FIELDS = [
     'city', 'state', 'zipcode', 'reference', 'latitude', 'longitude',
 ]
 
+# RUA, NUMERO, CIDADE E ESTADO SAO OBRIGATORIOS. Aqui, nao so na tela.
+#
+# POR QUE, em uma frase: este endereco vira a string que o app do ENTREGADOR
+# manda pro mapa (formatAddress -> orders.delivery_address -> enderecoParaBusca),
+# e endereco sem cidade e uma RUA SOLTA -- "Rua Exemplo, 97". O Waze aceita e
+# pode largar o entregador em qualquer cidade do pais com uma rua desse nome.
+#
+# A tela ja exige os quatro desde 09/12/2026, mas validacao de tela nao e regra:
+# vale so na versao que o cliente tem instalada, e nao vale pra quem chama a API
+# direto. Mesmo buraco do `is_available` do entregador, achado no mesmo dia --
+# o app barrava e o backend aceitava, e por isso havia entregador ONLINE que o
+# motor pulava em silencio.
+#
+# Dos 39 enderecos salvos ate hoje, NENHUM esta incompleto -- mas so porque todo
+# mundo digitou o CEP, que preenche cidade e estado sozinho. Era habito segurando
+# a regra. Isto aqui transforma em regra.
+_ENDERECO_OBRIGATORIOS = {
+    'street': 'rua',
+    'number': 'numero',
+    'city': 'cidade',
+    'state': 'estado',
+}
+
+
+def _faltando_no_endereco(payload, parcial=False):
+    """Quais campos obrigatorios faltam. Devolve lista de nomes em portugues.
+
+    `parcial=True` (PUT): so olha o que veio no corpo -- um update que nao
+    menciona a cidade nao pode ser recusado por ela, mas um que mande cidade
+    VAZIA e uma tentativa de apagar, e essa e barrada.
+    """
+    faltando = []
+    for campo, nome in _ENDERECO_OBRIGATORIOS.items():
+        if parcial and campo not in payload:
+            continue
+        if not str(payload.get(campo) or '').strip():
+            faltando.append(nome)
+    return faltando
+
+
 
 def _auth_client():
     """Retorna (user_id, None) se for um cliente válido, ou (None, error_response)."""
@@ -336,6 +376,14 @@ def create_address(conn):
     payload = {k: data.get(k) for k in ADDRESS_FIELDS if k in data}
     payload.setdefault('label', 'Endereço')
 
+    faltando = _faltando_no_endereco(payload)
+    if faltando:
+        return jsonify({
+            "status": "error",
+            "error": "Falta preencher: " + ", ".join(faltando)
+                     + ". Dica: o CEP preenche rua, bairro, cidade e estado.",
+        }), 400
+
     with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
         # Primeiro endereço do cliente vira o padrão automaticamente
         cur.execute("SELECT COUNT(*) AS c FROM client_addresses WHERE user_id = %s", (user_id,))
@@ -366,6 +414,15 @@ def update_address(conn, address_id):
     updates = {k: data.get(k) for k in ADDRESS_FIELDS if k in data}
     if not updates:
         return jsonify({"status": "error", "error": "No valid fields to update"}), 400
+
+    # parcial=True: o PUT manda so o que mudou. O que ele NAO menciona fica como
+    # esta; o que ele menciona vazio e tentativa de apagar, e ai barra.
+    faltando = _faltando_no_endereco(updates, parcial=True)
+    if faltando:
+        return jsonify({
+            "status": "error",
+            "error": "Não dá para deixar em branco: " + ", ".join(faltando) + ".",
+        }), 400
 
     with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
         set_clause = ", ".join([f"{k} = %s" for k in updates.keys()])
