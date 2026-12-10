@@ -75,6 +75,20 @@ _DEFAULTS: dict[str, Decimal] = {
     # O entregador recebe o frete integral MENOS esta taxa. Editável no admin
     # (campo "Taxa de administração sobre o frete", key financial_delivery_commission).
     "financial_delivery_commission": Decimal("0.15"),
+    # TAXA DE COLETA — paga ao entregador pela ida ATE A LOJA.
+    #
+    # O frete e calculado da LOJA ate o cliente. A perna de antes, de onde o
+    # entregador esta ate a loja, nunca foi paga por ninguem. Medido em
+    # 09/12/2026 (uma entrega da Me Mimei): o sistema contou
+    # 5,5 km e o odometro dele deu 9 km. Quase 3,5 km por conta propria.
+    #
+    # Bancada pela PLATAFORMA: o frete cobrado do cliente NAO muda. Por isso
+    # `margem_frete` passa a ser negativa em toda entrega — e esse e o valor
+    # certo: e o subsidio aparecendo num campo que da pra auditar, em vez de
+    # sumir como some o desconto do Clube.
+    #
+    # Editavel no admin (Configuracoes > Taxas). 0 desliga.
+    "courier_pickup_fee":         Decimal("2.50"),
     # Raio de atendimento em km (chave já existente e editável no admin em
     # "Raio máximo de entrega"). O cliente só vê restaurantes dentro deste raio
     # dele, e o entregador só vê pedidos cujo restaurante está dentro deste raio
@@ -342,6 +356,9 @@ def _normalize(rows: list[tuple[str, str]]) -> dict[str, Decimal]:
               #   coupon_max_discount_pct: o teto de desconto do parceiro estava
               #   preso em 30%, qualquer número que o admin mostrasse.
               "road_distance_factor", "coupon_max_discount_pct",
+              # courier_pickup_fee TAMBEM precisa estar aqui, pelo mesmo motivo
+              # descrito acima — senao o admin salva e nada muda.
+              "courier_pickup_fee",
               # Capacidade e alcance por veículo, pelo mesmo motivo.
               "capacidade_kg_bike", "capacidade_kg_moto",
               "capacidade_kg_carro", "capacidade_kg_utilitario",
@@ -461,17 +478,24 @@ def calculate_courier_payout(delivery_distance_km, delivery_fee=None) -> Decimal
     """
     Calcula quanto o entregador recebe por uma entrega.
 
-    Modelo atual: o entregador recebe o FRETE INTEGRAL menos a taxa de
-    administração retida pela plataforma (financial_delivery_commission,
-    editável no admin):
+    Modelo atual (desde 10/12/2026):
 
-        repasse = delivery_fee * (1 - taxa_administracao)
+        repasse = delivery_fee * (1 - taxa_administracao) + taxa_de_coleta
 
-    Assim a margem da plataforma sobre o frete é sempre uma fração POSITIVA do
-    frete (delivery_fee * taxa), nunca negativa, em qualquer distância. Isto
-    substituiu o modelo antigo (delivery_base_fee + delivery_per_km_fee * km),
-    que descasava do frete cobrado do cliente e gerava subsídio em entregas
-    curtas.
+    A TAXA DE COLETA existe porque o entregador roda DUAS pernas e o frete só
+    pagava uma. O frete é calculado da LOJA até o cliente; a ida de onde ele
+    está até a loja nunca foi paga por ninguém. Medido em 09/12/2026 no pedido
+    da Me Mimei: o sistema contou 5,5 km e o odômetro do entregador deu 9 km.
+
+    ⚠️ A margem da plataforma sobre o frete (`margem_frete`) agora é NEGATIVA
+    em toda entrega, e isso é o valor certo: quem banca a coleta é a
+    PLATAFORMA, não o cliente — o frete cobrado não mudou. O número negativo é
+    o subsídio aparecendo num campo auditável, em vez de sumir sem rastro como
+    some o desconto do Clube.
+
+    Antes de 10/12 o repasse era só `delivery_fee * (1 - taxa)`, e a margem era
+    sempre positiva. Antes disso ainda, era `delivery_base_fee +
+    delivery_per_km_fee * km`, que descasava do frete cobrado do cliente.
 
     `delivery_distance_km` é mantido na assinatura por compatibilidade com os
     chamadores, mas não é mais usado aqui (o frete cobrado, passado em
@@ -488,6 +512,18 @@ def calculate_courier_payout(delivery_distance_km, delivery_fee=None) -> Decimal
 
     admin_rate = s["financial_delivery_commission"]  # fração 0..1
     payout = fee * (Decimal("1") - admin_rate)
+
+    # Frete zero = RETIRADA no local: o cliente buscou, não houve entregador da
+    # Inksa, logo não há coleta a pagar. (Os três chamadores do caminho online
+    # já barram retirada e entrega própria antes de chegar aqui; esta guarda
+    # cobre o caminho do DINHEIRO, que chama direto com retirada=True.)
+    #
+    # Cupom de frete grátis NÃO cai nesta guarda: ele desconta o total do
+    # cliente mas não zera `delivery_fee` no pedido, porque quem banca é a
+    # plataforma. A coleta continua paga ali — o entregador rodou igual.
+    if fee > 0:
+        payout += s["courier_pickup_fee"]
+
     if payout < 0:
         payout = Decimal("0")
     return payout.quantize(Decimal("0.01"))
