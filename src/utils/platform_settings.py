@@ -175,6 +175,23 @@ _DEFAULTS: dict[str, Decimal] = {
     # Logoff automático por inatividade (minutos) nos apps Parceiro e Entregador.
     # 0/vazio = desliga o recurso. Editável no admin.
     "idle_logout_minutes":          Decimal("60"),
+    # PEDIDO PARADO NA LOJA — dois cutucões, contados do ACEITE.
+    #
+    # A loja aceita, começa a produzir e esquece de mexer no status. O pedido
+    # #1044 (12/12/2026) ficou 28 min em "aceito" com o cliente esperando e
+    # NENHUM entregador chamado — porque o motor só oferta a corrida quando o
+    # status vira `ready`. O parceiro não sabe disso; pra ele o pedido está
+    # andando.
+    #
+    # Os dois contam de `accepted_at`, que é exato e nunca é reescrito
+    # (⚠️ `updated_at` não serve: o repasse mexe nele — ver
+    # inksa-repasses-estado). 0 desliga cada um separadamente.
+    #
+    # 1º: ainda em "aceito" depois disto → "toque em Preparando".
+    "pedido_parado_min":            Decimal("10"),
+    # 2º: ainda não chegou em "pronto" depois disto → é este que destrava o
+    # entregador, por isso o prazo é mais largo e a mensagem é outra.
+    "pedido_sem_pronto_min":        Decimal("35"),
     # Minutos SEM SINAL DE VIDA até o entregador ser marcado offline.
     #
     # ⚠️ NÃO confundir com idle_logout_minutes. Aquele DESLOGA a sessão; este só
@@ -368,6 +385,9 @@ def _normalize(rows: list[tuple[str, str]]) -> dict[str, Decimal]:
               # _DEFAULTS — é exatamente a armadilha descrita acima.
               "pickup_commission_factor",
               "idle_logout_minutes", "courier_offline_minutes", "cart_reminder_minutes",
+              # ⚠️ Os dois de pedido parado TAMBEM precisam estar aqui, pelo
+              # mesmo motivo do pickup_commission_factor acima.
+              "pedido_parado_min", "pedido_sem_pronto_min",
               "referral_enabled", "referral_reward_brl", "referral_min_order_brl",
               "referral_validity_days", "referral_monthly_cap",
               "referral_welcome_min_brl"):

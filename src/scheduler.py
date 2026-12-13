@@ -854,6 +854,173 @@ def _avisar_lojas_fora_do_ar_job() -> None:
     logger.info("[FORA DO AR] %d parceiro(s) avisados", enviados)
 
 
+# Os dois cutucões de pedido parado. Push é lido de relance, no meio da
+# correria: o título diz QUAL pedido, o corpo diz O QUE FAZER numa frase.
+TEXTOS_PEDIDO_PARADO = {
+    "preparando": (
+        "Pedido #{numero} ainda como Aceito",
+        "Já são {min} min. Toque em Preparando — assim o cliente vê que a "
+        "comida dele começou.",
+    ),
+    # ⚠️ A frase mais importante das duas: o parceiro NÃO sabe que o status
+    # "Pronto" é o que chama o entregador. Pra ele o pedido está andando.
+    "pronto_plataforma": (
+        "Pedido #{numero}: falta marcar Pronto",
+        "O entregador só é chamado quando você marca Pronto. Enquanto não "
+        "marcar, ninguém sai para buscar.",
+    ),
+    "pronto_propria": (
+        "Pedido #{numero}: falta marcar Pronto",
+        "Já são {min} min desde o aceite. Marque Pronto quando o pedido sair "
+        "para entrega.",
+    ),
+}
+
+
+def _pedido_parado_job() -> None:
+    """Cutuca a loja que aceitou o pedido e nao mexeu mais no status.
+
+    O CASO REAL (12/12/2026, pedido #1044): a loja aceitou as 21:34, comecou a
+    produzir e nunca mexeu no status. 28 minutos depois o pedido seguia em
+    `accepted`, o cliente esperando sem nenhuma novidade na tela, e NENHUM
+    entregador tinha sido chamado -- porque o motor so oferta a corrida quando
+    o status vira `ready` (logic/reforco_de_oferta.py). Ninguem estava errado:
+    o parceiro nao tem como saber que o botao "Pronto" e o que destrava o
+    entregador.
+
+    Dois avisos, com prazos e mensagens diferentes:
+
+      1. `pedido_parado_min` (10) -- ainda em "aceito": lembra de marcar
+         Preparando. E cosmetico pro cliente, mas e o sintoma de que a loja
+         nao esta olhando o painel.
+      2. `pedido_sem_pronto_min` (35) -- ainda nao chegou em "pronto": este e
+         o que importa, porque e o que trava a corrida. Texto diferente pra
+         loja de entrega propria, onde nao existe entregador da Inksa.
+
+    🔑 Os dois contam de `accepted_at`, nao de `updated_at`. `updated_at` e
+    reescrito por outros processos (o repasse, entre eles) e ja mentiu sobre
+    data de pedido antes; `accepted_at` e gravado uma vez e nunca mais.
+
+    ⚠️ So olha pedido aceito nas ultimas 12 h. Sem esse corte, a primeira
+    rodada depois do deploy mandaria push de todo pedido velho que ficou
+    travado em `accepted` desde sempre -- varios por loja, de uma vez. Push
+    repetido e como se desinstala um app.
+
+    O teto e o mesmo UNIQUE de `partner_push_log` usado pelo aviso de loja fora
+    do ar, com a `janela` = "<numero>:<estagio>". Assim cada pedido tem direito
+    a um aviso de cada tipo, em vez de um por loja por dia -- que calaria o
+    segundo pedido parado do mesmo dia.
+    """
+    import psycopg2.extras
+    from .utils.helpers import get_db_connection
+    from .utils.platform_settings import get_settings
+
+    try:
+        s = get_settings()
+        min_parado = int(s.get("pedido_parado_min") or 0)
+        min_sem_pronto = int(s.get("pedido_sem_pronto_min") or 0)
+    except Exception:
+        logger.exception("[PEDIDO PARADO] Nao consegui ler os prazos")
+        return
+
+    if min_parado <= 0 and min_sem_pronto <= 0:
+        return                                   # desligado nos dois
+
+    try:
+        from zoneinfo import ZoneInfo
+        agora = _dt.datetime.now(
+            ZoneInfo(os.environ.get("SCHEDULER_TIMEZONE", "America/Sao_Paulo")))
+    except Exception:
+        agora = _dt.datetime.now()
+    alvos = []
+    conn = None
+    try:
+        conn = get_db_connection()
+        if not conn:
+            logger.error("[PEDIDO PARADO] Sem conexao — rodada abortada")
+            return
+        with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+            cur.execute("""
+                SELECT o.numero, o.status,
+                       floor(EXTRACT(EPOCH FROM (NOW() - o.accepted_at))/60)::int AS min_aceito,
+                       rp.id AS rid,
+                       rp.restaurant_name,
+                       NULLIF(TRIM(rp.fcm_token),'') AS token,
+                       COALESCE(rp.delivery_type,'platform') AS delivery_type
+                  FROM orders o
+                  JOIN restaurant_profiles rp ON o.restaurant_id = rp.id
+                 WHERE o.status IN ('accepted','preparing')
+                   AND o.accepted_at IS NOT NULL
+                   AND o.archived_at IS NULL
+                   AND o.accepted_at > NOW() - INTERVAL '12 hours'
+            """)
+            for r in cur.fetchall():
+                mins = int(r["min_aceito"] or 0)
+                # O de "pronto" vem primeiro: e o mais grave, e um pedido que
+                # ja passou dos dois prazos precisa ouvir ESTE, nao o outro.
+                if min_sem_pronto > 0 and mins >= min_sem_pronto:
+                    estagio = "pronto"
+                    chave = ("pronto_propria" if r["delivery_type"] == "own"
+                             else "pronto_plataforma")
+                elif (min_parado > 0 and mins >= min_parado
+                      and r["status"] == "accepted"):
+                    estagio = "preparando"
+                    chave = "preparando"
+                else:
+                    continue
+                if not r["token"]:
+                    continue                     # sem app instalado: nada a fazer aqui
+                alvos.append((r["rid"], r["token"], r["restaurant_name"],
+                              r["numero"], mins, estagio, chave))
+    except Exception:
+        logger.exception("[PEDIDO PARADO] Erro ao levantar pedidos parados")
+        return
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    if not alvos:
+        return
+
+    from .services.notification_service import send_push_notification
+    enviados = 0
+    for _rid, _token, _nome, _numero, _mins, _estagio, _chave in alvos:
+        titulo, corpo = TEXTOS_PEDIDO_PARADO[_chave]
+        titulo = titulo.format(numero=_numero, min=_mins)
+        corpo = corpo.format(numero=_numero, min=_mins)
+        # Reserva ANTES de enviar — mesmo motivo do aviso de loja fora do ar:
+        # envio que falha nao pode ser reinsistido a cada 2 minutos.
+        log_id = _reserva_aviso(_rid, agora, "pedido_parado",
+                                motivo=_estagio,
+                                janela="%s:%s" % (_numero, _estagio))
+        if not log_id:
+            continue                             # ja avisado neste pedido/estagio
+        try:
+            ok = send_push_notification(
+                _token, titulo, corpo,
+                {"type": "pedido_parado", "numero": str(_numero), "estagio": _estagio},
+                urgente=True,
+                # ⚠️ canal do app de destino: 'parceiro'. Canal que o app nao
+                # criou faz o Android descartar em silencio.
+                destino='parceiro',
+                # Etiqueta POR PEDIDO: o segundo aviso do mesmo pedido
+                # substitui o primeiro na gaveta, em vez de empilhar dois.
+                tag="pedido_parado_%s" % _numero,
+            )
+            if ok:
+                _marca_entregue(log_id)
+            enviados += 1
+            logger.info("[PEDIDO PARADO] #%s (%s) %s min — %s enviado=%s",
+                        _numero, _nome, _mins, _estagio, ok)
+        except Exception:
+            logger.exception("[PEDIDO PARADO] Falha ao avisar %s do #%s", _nome, _numero)
+    if enviados:
+        logger.info("[PEDIDO PARADO] %d aviso(s) enviados", enviados)
+
+
 def _rifa_cadastros_job() -> None:
     """Dá o número de boas-vindas a quem se cadastrou depois da campanha ligar.
 
@@ -1211,6 +1378,21 @@ def start_scheduler(app=None) -> None:
         misfire_grace_time=60,
     )
     logger.info("[SCHEDULER] Pre-alerta de entregador: a cada 2 minutos")
+    _scheduler.add_job(
+        func=_pedido_parado_job,
+        trigger="interval",
+        minutes=2,
+        id="pedido_parado",
+        name="Cutuca a loja que aceitou o pedido e nao mexeu mais no status",
+        replace_existing=True,
+        # 2 min da resolucao boa sem custo: o job sai na primeira linha quando
+        # nao ha nada, e o teto de envio e o UNIQUE de partner_push_log, nao
+        # a frequencia daqui.
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=60,
+    )
+    logger.info("[SCHEDULER] Pedido parado na loja: a cada 2 minutos")
     _dispatch_secs = int(os.environ.get("DISPATCH_TICK_SECONDS", "10"))
     _scheduler.add_job(
         func=_dispatch_tick_job,
