@@ -1869,13 +1869,91 @@ def get_order(order_id):
                      rp.address_neighborhood,
                      rp.address_city)), '') AS restaurant_address,
                    cp.first_name AS client_first_name,
-                   cp.last_name  AS client_last_name
+                   cp.last_name  AS client_last_name,
+                   -- CHAVE PIX de destino do repasse. Vem do PERFIL, nao do
+                   -- repasse: `payouts` nao guarda o destino. Logo, e a chave
+                   -- ATUAL -- se o parceiro trocar depois, ela nao e a que
+                   -- recebeu o PIX antigo. A tela diz isso em uma linha.
+                   -- ⚠️ Filtradas por tipo de usuario logo apos o fetch: sem
+                   -- isso o CLIENTE receberia a chave PIX da loja no JSON.
+                   rp.pix_key      AS restaurant_pix_key,
+                   rp.pix_key_type AS restaurant_pix_key_type,
+                   dp.pix_key      AS courier_pix_key,
+                   dp.pix_key_type AS courier_pix_key_type,
+                   -- QUEM ENTREGOU. O endpoint de LISTA ja trazia isto; o de
+                   -- detalhe nao, entao o extrato do parceiro nao tinha como
+                   -- dizer quem levou o pedido dele.
+                   -- Dados bancarios do entregador NAO entram aqui.
+                   dp.first_name   AS courier_first_name,
+                   dp.last_name    AS courier_last_name,
+                   dp.vehicle_type AS courier_vehicle,
+                   dp.vehicle_plate AS courier_plate,
+                   -- A OCORRENCIA, se houve. Um pedido pode em tese ter mais de
+                   -- uma; pega a mais recente.
+                   inc.reason        AS incident_reason,
+                   inc.notes         AS incident_notes,
+                   inc.photo_url     AS incident_photo_url,
+                   inc.resolution    AS incident_resolution,
+                   inc.outcome       AS incident_outcome,
+                   inc.fault         AS incident_fault,
+                   inc.refund_amount AS incident_refund_amount,
+                   inc.refund_status AS incident_refund_status,
+                   inc.auto_decided  AS incident_auto_decided,
+                   inc.created_at    AS incident_created_at,
+                   inc.resolved_at   AS incident_resolved_at,
+                   -- O REPASSE deste pedido, do ponto de vista de QUEM PERGUNTA.
+                   --
+                   -- ⚠️ O vinculo e payout_items, NAO orders (nao existe
+                   -- orders.payout_id) e NAO payouts.order_ids_included (essa
+                   -- coluna existe e esta vazia em 100% das linhas).
+                   --
+                   -- ⚠️ O MESMO pedido gera item pra loja E pro entregador (24
+                   -- itens pra 20 pedidos). Sem o filtro de partner_type a loja
+                   -- veria o repasse do motoboy. O tipo vem de quem chamou.
+                   rep.net_amount        AS payout_net,
+                   rep.gross_amount      AS payout_gross,
+                   rep.fee               AS payout_fee,
+                   rep.breakdown         AS payout_breakdown,
+                   rep.status            AS payout_status,
+                   rep.method            AS payout_method,
+                   rep.payment_ref       AS payout_ref,
+                   rep.paid_at           AS payout_paid_at,
+                   rep.payout_created_at AS payout_created_at,
+                   rep.cash_debt_deducted AS payout_cash_debt_deducted
               FROM orders o
               LEFT JOIN restaurant_profiles rp ON o.restaurant_id = rp.id
               LEFT JOIN client_profiles cp ON o.client_id = cp.id
+              LEFT JOIN delivery_profiles dp ON o.delivery_id = dp.id
+              LEFT JOIN LATERAL (
+                    SELECT i.*
+                      FROM delivery_incidents i
+                     WHERE i.order_id = o.id
+                     ORDER BY i.created_at DESC
+                     LIMIT 1
+              ) inc ON TRUE
+              LEFT JOIN LATERAL (
+                    SELECT pi.net_amount, pi.gross_amount, pi.fee, pi.breakdown,
+                           pay.status, pay.method, pay.payment_ref,
+                           -- completed_at esta NULO em todas as 22 linhas;
+                           -- payment_date e a data real do PIX.
+                           COALESCE(pay.payment_date, pay.completed_at) AS paid_at,
+                           pay.created_at        AS payout_created_at,
+                           pay.cash_debt_deducted
+                      FROM payout_items pi
+                      JOIN payouts pay ON pay.id = pi.payout_id
+                     WHERE pi.order_id = o.id
+                       AND pi.partner_type::text = %s
+                     ORDER BY pi.created_at DESC
+                     LIMIT 1
+              ) rep ON TRUE
              WHERE o.id = %s
         """
-        params = [str(order_id)]
+        # Quem pergunta decide QUAL repasse aparece. 'client' nao tem repasse:
+        # o valor casa com nada e a secao vem vazia, que e o certo.
+        params = [
+            {'restaurant': 'restaurant', 'delivery': 'delivery'}.get(user_type, 'admin'),
+            str(order_id),
+        ]
 
         # Escopo por dono — sem isto qualquer logado leria o pedido de qualquer
         # outro so trocando o id na URL.
@@ -1900,6 +1978,33 @@ def get_order(order_id):
 
         order = dict(row)
         order.pop('pickup_code', None)
+
+        # DADOS BANCARIOS: cada um ve APENAS a propria chave.
+        # A loja ve a dela (pra conferir pra onde foi o repasse), o entregador
+        # ve a dele. Ninguem ve a do outro, e o cliente nao ve nenhuma.
+        if user_type != 'restaurant':
+            order.pop('restaurant_pix_key', None)
+            order.pop('restaurant_pix_key_type', None)
+        if user_type != 'delivery':
+            order.pop('courier_pix_key', None)
+            order.pop('courier_pix_key_type', None)
+
+        # RATEIO INTERNO fora do app do CLIENTE.
+        #
+        # `SELECT o.*` devolve TODA coluna de orders, entao o navegador do
+        # cliente vinha recebendo quanto a loja recebeu, quanto a plataforma
+        # reteve, quanto o entregador ganhou e a margem do frete -- que desde a
+        # taxa de coleta e NEGATIVA. Nenhuma tela mostrava, mas estava no JSON,
+        # visivel pra quem abrisse o inspetor.
+        #
+        # Conferido antes de cortar: nenhum arquivo do app do cliente le estes
+        # campos, entao remover nao quebra nada la.
+        #
+        # Loja, entregador e admin continuam recebendo: e o extrato deles.
+        if user_type == 'client':
+            for _interno in ('valor_repassado_restaurante', 'valor_repassado_entregador',
+                             'comissao_plataforma', 'margem_frete', 'desconto_parceiro'):
+                order.pop(_interno, None)
         # O delivery_code (4 letras) é o que o CLIENTE mostra ao entregador pra
         # confirmar a entrega — então o próprio cliente PRECISA vê-lo na tela de
         # acompanhamento. Continua escondido pros demais (o entregador pega do

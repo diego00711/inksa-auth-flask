@@ -757,6 +757,48 @@ def get_my_payouts():
                 (restaurant_id,))
             commission_debt = float((cur.fetchone() or {}).get('divida') or 0)
 
+            # PEDIDO A PEDIDO — de onde o "A Receber" saiu.
+            #
+            # A tela mostrava só o total. Extrato que o parceiro nao consegue
+            # conferir vira desconfianca, e desconfianca com dinheiro nao volta
+            # atras. Vai no MESMO endpoint que a pagina ja chama: lista separada
+            # custaria outra ida ao banco (~177ms) so pra desenhar a mesma tela.
+            #
+            # ⚠️ O vinculo pedido→repasse e payout_items, filtrado por
+            # partner_type='restaurant'. Sem esse filtro apareceria o repasse do
+            # ENTREGADOR do mesmo pedido (sao 24 itens pra 20 pedidos).
+            cur.execute("""
+                SELECT o.id,
+                       o.numero,
+                       o.created_at,
+                       o.completed_at,
+                       o.total_amount,
+                       o.delivery_fee,
+                       o.valor_repassado_restaurante,
+                       o.comissao_plataforma,
+                       o.status,
+                       o.payment_method,
+                       rep.status     AS payout_status,
+                       rep.paid_at    AS payout_paid_at,
+                       rep.net_amount AS payout_net
+                  FROM orders o
+                  LEFT JOIN LATERAL (
+                        SELECT pi.net_amount, pay.status,
+                               COALESCE(pay.payment_date, pay.completed_at) AS paid_at
+                          FROM payout_items pi
+                          JOIN payouts pay ON pay.id = pi.payout_id
+                         WHERE pi.order_id = o.id
+                           AND pi.partner_type::text = 'restaurant'
+                         ORDER BY pi.created_at DESC
+                         LIMIT 1
+                  ) rep ON TRUE
+                 WHERE o.restaurant_id = %s
+                   AND o.status = 'delivered'
+                 ORDER BY o.created_at DESC
+                 LIMIT %s
+            """, (restaurant_id, limit))
+            pedidos_rows = cur.fetchall()
+
             return jsonify({
                 "status": "success",
                 "balance": round(a_receber, 2),
@@ -776,6 +818,27 @@ def get_my_payouts():
                         "reference": r.get('payment_ref'),
                     }
                     for r in rows
+                ],
+                "pedidos": [
+                    {
+                        "id": str(r['id']),
+                        # Sem `numero` a tela cai no pedaco do uuid
+                        # ("#4BFF3AC8") -- justamente o que ninguem consegue
+                        # ditar no telefone. Ver utils/pedidoNumero.js.
+                        "numero": r.get('numero'),
+                        "created_at": r.get('created_at'),
+                        "completed_at": r.get('completed_at'),
+                        "total_amount": float(r['total_amount'] or 0),
+                        "delivery_fee": float(r['delivery_fee'] or 0),
+                        "liquido": float(r['valor_repassado_restaurante'] or 0),
+                        "comissao": float(r['comissao_plataforma'] or 0),
+                        "payment_method": r.get('payment_method'),
+                        # None = entregue mas ainda nao entrou em repasse nenhum.
+                        "payout_status": r.get('payout_status'),
+                        "payout_paid_at": r.get('payout_paid_at'),
+                        "payout_net": (float(r['payout_net']) if r.get('payout_net') is not None else None),
+                    }
+                    for r in pedidos_rows
                 ],
             }), 200
 
