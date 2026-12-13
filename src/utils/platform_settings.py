@@ -189,6 +189,21 @@ _DEFAULTS: dict[str, Decimal] = {
     #
     # 1º: ainda em "aceito" depois disto → "toque em Preparando".
     "pedido_parado_min":            Decimal("10"),
+    # OFERTA ANTECIPADA — chamar o entregador ANTES da comida ficar pronta.
+    #
+    # Até 12/12/2026 a corrida só era ofertada no "Pronto", então a perna de
+    # ida à loja acontecia TODA depois da comida pronta: ela esfriava no balcão
+    # enquanto o motor procurava alguém e ele cavalgava até lá.
+    #
+    # Agora o pedido entra na fila de oferta `oferta_antecipada_min` minutos
+    # depois de virar "preparando", pra ele viajar enquanto a comida frita.
+    #
+    # ⚠️ O preço disto é o entregador ESPERANDO no balcão, de graça, e sem
+    # poder pegar outra corrida (entrega em sequência está fechada). Por isso
+    # NÃO é zero: a folga existe pra ele chegar perto da hora, não antes dela.
+    # Subir este número = menos espera pro entregador e mais espera pro cliente.
+    # 0 DESLIGA e volta ao comportamento antigo (oferta só no "pronto").
+    "oferta_antecipada_min":        Decimal("15"),
     # 2º: ainda não chegou em "pronto" depois disto → é este que destrava o
     # entregador, por isso o prazo é mais largo e a mensagem é outra.
     "pedido_sem_pronto_min":        Decimal("35"),
@@ -387,7 +402,7 @@ def _normalize(rows: list[tuple[str, str]]) -> dict[str, Decimal]:
               "idle_logout_minutes", "courier_offline_minutes", "cart_reminder_minutes",
               # ⚠️ Os dois de pedido parado TAMBEM precisam estar aqui, pelo
               # mesmo motivo do pickup_commission_factor acima.
-              "pedido_parado_min", "pedido_sem_pronto_min",
+              "pedido_parado_min", "pedido_sem_pronto_min", "oferta_antecipada_min",
               "referral_enabled", "referral_reward_brl", "referral_min_order_brl",
               "referral_validity_days", "referral_monthly_cap",
               "referral_welcome_min_brl"):

@@ -125,24 +125,35 @@ def get_dashboard_stats():
             _drv_lng = delivery_profile.get('lng')
             if _drv_lat is not None and _drv_lng is not None:
                 from ..utils.platform_settings import get_settings
-                _radius_m = float(get_settings()["platform_max_delivery_radius"]) * 1000.0
-                cur.execute("""
+                # A contagem TEM que usar a mesma regra do motor e da lista.
+                # Se ela ficasse so nos dois status antigos, o entregador veria
+                # "0 disponiveis" com uma corrida ofertada na tela. Ver
+                # utils/oferta.py -- a condicao vive la pra nao divergir.
+                from ..utils.oferta import sql_status_ofertavel
+                _st = get_settings()
+                _radius_m = float(_st["platform_max_delivery_radius"]) * 1000.0
+                _ofer_sql, _ofer_par = sql_status_ofertavel(
+                    "o", _st.get("oferta_antecipada_min"))
+                cur.execute(f"""
                     SELECT COUNT(*) as available_count
                     FROM orders o
                     LEFT JOIN restaurant_profiles rp ON o.restaurant_id = rp.id
-                    WHERE (o.status = 'ready' OR o.status = 'accepted_by_delivery')
+                    WHERE {_ofer_sql}
                       AND o.delivery_id IS NULL
                       AND (rp.latitude IS NULL OR rp.longitude IS NULL OR
                            earth_distance(ll_to_earth(rp.latitude, rp.longitude),
                                           ll_to_earth(%s, %s)) <= %s)
-                """, (float(_drv_lat), float(_drv_lng), _radius_m))
+                """, (*_ofer_par, float(_drv_lat), float(_drv_lng), _radius_m))
             else:
-                cur.execute("""
+                from ..utils.platform_settings import get_settings as _gs
+                from ..utils.oferta import sql_status_ofertavel as _sq
+                _ofer_sql2, _ofer_par2 = _sq("", _gs().get("oferta_antecipada_min"))
+                cur.execute(f"""
                     SELECT COUNT(*) as available_count
                     FROM orders
-                    WHERE (status = 'ready' OR status = 'accepted_by_delivery')
+                    WHERE {_ofer_sql2}
                       AND delivery_id IS NULL
-                """)
+                """, _ofer_par2)
             available_result = cur.fetchone()
             if available_result:
                 response_data["available"] = available_result['available_count']

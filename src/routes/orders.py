@@ -649,9 +649,20 @@ def update_order_status(order_id):
                 _arch.pop('delivery_code', None)
                 return jsonify(_arch), 200
 
+            # `preparing_at` e gravado UMA vez (COALESCE) e nunca reescrito:
+            # e a marca que a oferta antecipada usa pra contar os 15 min. Nao
+            # da pra usar `updated_at` -- outros processos o reescrevem, e nao
+            # existe historico de status nesta base.
             cur.execute(
-                "UPDATE orders SET status = %s, updated_at = NOW() WHERE id = %s RETURNING *",
-                (new_status_internal, str(order_id))
+                """UPDATE orders
+                      SET status = %s,
+                          preparing_at = CASE WHEN %s = 'preparing'
+                                              THEN COALESCE(preparing_at, NOW())
+                                              ELSE preparing_at END,
+                          updated_at = NOW()
+                    WHERE id = %s
+                RETURNING *""",
+                (new_status_internal, new_status_internal, str(order_id))
             )
             updated_order = dict(cur.fetchone())
             conn.commit()
@@ -2373,8 +2384,13 @@ def _run_dispatch_tick(cur, settings):
     daily_target = _f("dispatch_daily_target") or 10.0
     default_rating = _f("dispatch_default_rating") or 4.0
 
+    # OFERTA ANTECIPADA: a condicao de "pode ofertar" mora em utils/oferta.py,
+    # porque ela existe em QUATRO consultas. Mudar so aqui faria o entregador
+    # receber push de uma corrida que nao aparece na lista nem na contagem dele.
+    from ..utils.oferta import sql_status_ofertavel
+    _ofer_sql, _ofer_par = sql_status_ofertavel("o", _f("oferta_antecipada_min"))
     cur.execute(
-        """
+        f"""
         SELECT o.id, o.offer_courier_id, o.offer_expires_at, o.offer_passed_ids,
                COALESCE(o.peso_total_kg, 0) AS peso_total_kg,
                COALESCE(o.delivery_distance_km, 0) AS dist_entrega_km,
@@ -2382,7 +2398,7 @@ def _run_dispatch_tick(cur, settings):
           FROM orders o
           JOIN restaurant_profiles rp ON rp.id = o.restaurant_id
          WHERE o.delivery_id IS NULL
-           AND o.status IN ('ready', 'accepted_by_delivery')
+           AND {_ofer_sql}
            -- ENTREGA PRÓPRIA não entra no despacho: a loja entrega com gente
            -- dela. Sem isto o motor ofertava o pedido a entregador Inksa, que
            -- ia até o balcão buscar algo que não é dele. NULL = 'platform'.
@@ -2397,7 +2413,8 @@ def _run_dispatch_tick(cur, settings):
          ORDER BY o.created_at ASC
          LIMIT 20
          FOR UPDATE OF o SKIP LOCKED
-        """
+        """,
+        _ofer_par,
     )
     pending = cur.fetchall()
     for od in pending:
@@ -2646,7 +2663,12 @@ def get_available_orders():
             # RESTAURANTE está no raio dele. Fail-open sem coords. No modo
             # atribuição não é usado (a oferta já respeitou o raio).
             radius_clause = ""
-            params = []
+            # params JA NASCE com o parametro da oferta antecipada, porque o
+            # %s dela vem ANTES de raio/carga/alcance/oferta no SQL. Lista
+            # vazia quando o recurso esta desligado.
+            from ..utils.oferta import sql_status_ofertavel as _sql_ofertavel
+            _ofer_sql, params = _sql_ofertavel(
+                "o", _settings.get("oferta_antecipada_min"))
             if (not assign_on) and drv_lat is not None and drv_lng is not None:
                 # Raio POR TIPO DE VEÍCULO: bike alcança menos que moto/carro.
                 # Se o específico estiver 0/vazio (ou for 'outro'), usa o global.
@@ -2755,7 +2777,7 @@ def get_available_orders():
                 FROM orders o
                 LEFT JOIN restaurant_profiles rp ON o.restaurant_id = rp.id
                 WHERE
-                    (o.status = 'ready' OR o.status = 'accepted_by_delivery')
+                    {_ofer_sql}
                     AND o.delivery_id IS NULL
                     -- Pedido de loja com ENTREGA PRÓPRIA nunca aparece pro
                     -- entregador Inksa. Mesma trava do motor de despacho.
@@ -2990,13 +3012,22 @@ def accept_order_by_delivery(order_id):
             cur.execute(f"""
                 UPDATE orders
                 SET delivery_id = %s,
-                    status = 'accepted_by_delivery',
+                    -- ⚠️ OFERTA ANTECIPADA: aceitar um pedido que ainda esta
+                    -- em "preparando" NAO pode mexer no status. A maquina de
+                    -- estados so vai de 'preparing' pra 'ready', e de
+                    -- 'accepted_by_delivery' so da pra ir a 'delivering' -- se
+                    -- o aceite empurrasse o status aqui, A LOJA NUNCA MAIS
+                    -- conseguiria marcar Pronto. Quem guarda a atribuicao e
+                    -- `delivery_id`, nao `status`; os dois sao independentes
+                    -- de proposito.
+                    status = CASE WHEN status = 'preparing' THEN status
+                                  ELSE 'accepted_by_delivery' END,
                     offer_courier_id = NULL,
                     offer_expires_at = NULL,
                     updated_at = NOW()
                 WHERE id = %s
                   AND delivery_id IS NULL
-                  AND status IN ('ready', 'accepted_by_delivery')
+                  AND status IN ('ready', 'accepted_by_delivery', 'preparing')
                   {_offer_cond}
                 RETURNING *
             """, (delivery_profile_id, str(order_id), *_offer_params))
