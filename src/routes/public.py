@@ -58,6 +58,11 @@ def public_app_config():
     Expoe:
       - `idle_logout_minutes`: logoff automatico por inatividade nos apps
         Parceiro/Entregador. 0 = recurso desligado.
+      - `store_stale_minutes`: quantos minutos sem heartbeat do painel antes do
+        backend FECHAR a loja (so vale pra loja sem horario automatico). O app
+        do Parceiro usa isto no aviso que mostra quando a loja abre -- se o
+        numero vivesse tambem no texto da tela, os dois divergiriam no primeiro
+        ajuste. NAO e o idle_logout: aquele desloga a SESSAO, este fecha a LOJA.
       - `indicacao_ligada`: se o programa indique-e-ganhe aceita codigo AGORA.
         O app do Cliente usa isto para decidir se mostra a faixa "convite
         ativo: primeiro pedido sem frete". Sem esta flag a faixa aparecia com
@@ -66,6 +71,9 @@ def public_app_config():
 
     Editavel no admin em Configuracoes. Extensivel para outras flags de UX."""
     from ..utils.referrals import esta_ligado
+    # Import local: scheduler.py nao tem efeito nenhum no import (so logger e
+    # constantes), mas local deixa claro que esta rota nao liga o scheduler.
+    from ..scheduler import MINUTOS_SEM_SINAL_PARA_FECHAR
 
     default_idle = 60
     # Fora do try do banco abaixo: get_settings() tem cache e conexao proprios,
@@ -75,6 +83,7 @@ def public_app_config():
     conn = get_db_connection()
     if not conn:
         return jsonify({"idle_logout_minutes": default_idle,
+                        "store_stale_minutes": MINUTOS_SEM_SINAL_PARA_FECHAR,
                         "indicacao_ligada": indicacao_ligada}), 200
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
@@ -91,10 +100,12 @@ def public_app_config():
         if val != 0:
             val = max(5, min(val, 1440))
         return jsonify({"idle_logout_minutes": val,
+                        "store_stale_minutes": MINUTOS_SEM_SINAL_PARA_FECHAR,
                         "indicacao_ligada": indicacao_ligada}), 200
     except Exception:
         logger.exception("Erro em public_app_config")
         return jsonify({"idle_logout_minutes": default_idle,
+                        "store_stale_minutes": MINUTOS_SEM_SINAL_PARA_FECHAR,
                         "indicacao_ligada": indicacao_ligada}), 200
     finally:
         conn.close()

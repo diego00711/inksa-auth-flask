@@ -26,11 +26,21 @@ _scheduler: BackgroundScheduler | None = None
 # Uma constante só, usada pelos DOIS jobs que dependem disso (_apply_opening_
 # hours_job e _close_stale_restaurants_job) — se cada um tiver o seu número,
 # eles divergem e a loja fica num estado que nenhum dos dois explica.
-# O painel do parceiro pinga a cada 4 min enquanto estiver aberto, então 45 min
-# são 11 pings perdidos: folga de sobra pra queda de internet ou recarregar a
-# página. ⚠️ No app Android com a tela apagada o timer do webview estrangula e
-# o ping pode parar — por isso a folga é larga e não apertada.
-MINUTOS_SEM_SINAL_PARA_FECHAR = 45
+# O painel do parceiro pinga a cada 4 min enquanto estiver aberto.
+#
+# ⚠️ No app Android com a tela apagada o timer do webview estrangula e o ping
+# PARA — e era isso que fechava a loja de quem estava ali, com o painel aberto,
+# só sem tocar na tela. Com 45 min o tablet no balcão perdia a loja em menos de
+# uma hora de movimento parado; o dono voltava e não entendia por quê.
+#
+# 150 min (2h30) são ~37 pings perdidos. Decidido em 12/12/2026, junto com o
+# aviso que o painel passou a mostrar quando a loja abre — o parceiro agora SABE
+# que precisa manter o painel de pé, o que é o que torna a folga larga aceitável.
+#
+# 🔑 Este número é servido pro app em /api/public/app-config
+# (`store_stale_minutes`), pro texto na tela e a regra real não divergirem.
+# Mudou aqui, muda na tela sozinho.
+MINUTOS_SEM_SINAL_PARA_FECHAR = 150
 
 # Quanto tempo um pedido pode ficar em 'awaiting_payment' antes do sistema ir
 # atrás do desfecho dele no gateway.
