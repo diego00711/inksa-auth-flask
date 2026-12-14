@@ -1021,6 +1021,168 @@ def _pedido_parado_job() -> None:
         logger.info("[PEDIDO PARADO] %d aviso(s) enviados", enviados)
 
 
+def _pedido_sem_aceite_job() -> None:
+    """Avisa O ADMIN do pedido que a loja NUNCA aceitou.
+
+    O CASO REAL (13/12/2026, pedido #1045): o cliente pediu 21:24 na Ka lanches,
+    pagou R$ 34,92 no cartao, ninguem aceitou. Ele esperou 29 minutos e cancelou
+    sozinho. Em nenhum momento desses 29 minutos alguem foi avisado -- nem a
+    loja, nem o admin, nem ele.
+
+    O `_pedido_parado_job` logo acima nao pega este caso: o WHERE dele exige
+    `accepted_at IS NOT NULL`. Pedido em `pending` nao existe pra ele. Ironia
+    que vale registrar: aquele job nasceu em 12/12 do pedido #1044, do MESMO
+    cliente, na noite anterior. Consertamos "aceitou e parou" e ele caiu em
+    "nem aceitou" -- o degrau logo acima.
+
+    ⚠️ POR QUE O AVISO VAI PRO ADMIN, E NAO PRA LOJA
+    Push pra loja aqui seria repetir o aviso que JA FALHOU: o de pedido novo
+    saiu quando o pedido entrou e nao tocou. E nao tocou porque a loja que
+    deixa pedido morrer e, justamente, a que atende pelo navegador do CELULAR
+    -- o Android mata o navegador em segundo plano e o canal de alerta so
+    existe dentro do APK (ver fcm_platform e services/notification_service.py).
+    Medido nos pedidos desde 01/10/2026: lojas com painel no PC perderam 1
+    pedido em 14; lojas no celular, 3 em 8.
+
+    O canal que COMPROVADAMENTE funciona com essas lojas e um humano no
+    WhatsApp: em 11/12 o Diego cutucou a Ka lanches e ela aceitou 13 min depois
+    do pedido. Entao o alarme existe pra por o humano em movimento, com o
+    telefone da loja ja dentro do e-mail.
+
+    O teto e o mesmo UNIQUE de `partner_push_log`, com `janela` = numero do
+    pedido: um aviso por pedido, nunca uma enxurrada por loja.
+    """
+    import psycopg2.extras
+    from .utils.helpers import get_db_connection
+    from .utils.platform_settings import get_settings
+    from .utils import email_service
+
+    try:
+        minutos = int(get_settings().get("pedido_sem_aceite_min") or 0)
+    except Exception:
+        logger.exception("[SEM ACEITE] Nao consegui ler o prazo")
+        return
+    if minutos <= 0:
+        return                                   # desligado no admin
+
+    destino = os.environ.get("MONITOR_EMAIL") or os.environ.get("ADMIN_EMAIL")
+
+    try:
+        from zoneinfo import ZoneInfo
+        agora = _dt.datetime.now(
+            ZoneInfo(os.environ.get("SCHEDULER_TIMEZONE", "America/Sao_Paulo")))
+    except Exception:
+        agora = _dt.datetime.now()
+
+    alvos = []
+    conn = None
+    try:
+        conn = get_db_connection()
+        if not conn:
+            logger.error("[SEM ACEITE] Sem conexao — rodada abortada")
+            return
+        with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+            # ⚠️ O corte de 12h existe pelo mesmo motivo do job de cima: sem
+            # ele, a primeira rodada depois do deploy avisaria de todo pedido
+            # velho que ficou preso em `pending` desde sempre.
+            cur.execute("""
+                SELECT o.numero, o.total_amount,
+                       floor(EXTRACT(EPOCH FROM (NOW() - o.created_at))/60)::int AS min_parado,
+                       rp.id AS rid, rp.restaurant_name, rp.phone,
+                       rp.fcm_platform,
+                       floor(EXTRACT(EPOCH FROM (NOW() - rp.last_heartbeat))/60)::int AS min_sem_painel
+                  FROM orders o
+                  JOIN restaurant_profiles rp ON o.restaurant_id = rp.id
+                 WHERE o.status = 'pending'
+                   AND o.accepted_at IS NULL
+                   AND o.archived_at IS NULL
+                   AND o.created_at > NOW() - INTERVAL '12 hours'
+                   AND o.created_at < NOW() - make_interval(mins => %s)
+              ORDER BY o.created_at
+            """, (minutos,))
+            alvos = [dict(r) for r in cur.fetchall()]
+    except Exception:
+        logger.exception("[SEM ACEITE] Erro ao buscar pedidos")
+        return
+    finally:
+        if conn:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    if not alvos:
+        return
+
+    # Reserva ANTES de montar o e-mail: se o envio falhar, o aviso nao e
+    # reinsistido a cada 2 minutos -- que e o que o teto existe pra impedir.
+    novos = []
+    for a in alvos:
+        if _reserva_aviso(a["rid"], agora, "pedido_sem_aceite",
+                          motivo="sem_aceite", janela=str(a["numero"])):
+            novos.append(a)
+
+    if not novos:
+        return
+
+    for a in novos:
+        logger.warning("[SEM ACEITE] Pedido #%s na %s ha %s min SEM ACEITE",
+                       a["numero"], a["restaurant_name"], a["min_parado"])
+
+    if not destino:
+        logger.error("[SEM ACEITE] %d pedido(s) sem aceite e SEM DESTINO — "
+                     "configure MONITOR_EMAIL", len(novos))
+        return
+
+    # Como o parceiro recebe (ou nao recebe) o aviso de pedido novo. E o que
+    # decide se adianta esperar ou se e pra pegar o telefone agora.
+    PAINEL = {
+        "android": "app instalado (o aviso toca)",
+        "ios": "app instalado (o aviso toca)",
+        "web-desktop": "painel no PC (o aviso toca)",
+        "web-mobile": "celular pelo site — O AVISO NAO TOCA",
+    }
+
+    linhas = []
+    for a in novos:
+        painel = PAINEL.get(a.get("fcm_platform"), "aviso: sem registro")
+        sem_painel = a.get("min_sem_painel")
+        sinal = ("painel sem sinal ha %s min" % sem_painel) if sem_painel is not None \
+                else "painel nunca deu sinal"
+        linhas.append(
+            '<li style="margin-bottom:14px">'
+            '<b>Pedido #%s</b> — %s<br>'
+            '<span style="color:#555">parado ha <b>%s min</b> · %s · %s<br>'
+            'telefone da loja: <b>%s</b> · %s</span></li>'
+            % (a["numero"], a.get("restaurant_name") or "loja sem nome",
+               a["min_parado"],
+               ("R$ %.2f" % float(a["total_amount"] or 0)).replace(".", ","),
+               sinal, a.get("phone") or "nao cadastrado", painel)
+        )
+
+    assunto = "[Inksa] Pedido #%s sem aceite ha %s min" % (
+        novos[0]["numero"], novos[0]["min_parado"])
+    if len(novos) > 1:
+        assunto += " (+%d)" % (len(novos) - 1)
+
+    html = email_service.render_simple(
+        "Pedido esperando a loja",
+        "<p>%d pedido(s) pago(s) e ninguem aceitou:</p><ul>%s</ul>"
+        "<p>O cliente esta na tela de acompanhamento vendo o primeiro passo "
+        "parado. Ele pode cancelar sozinho pelo app, e o estorno e automatico "
+        "— mas ai a venda ja foi embora.</p>"
+        "<p style='color:#777;font-size:13px'>Cada pedido avisa UMA vez. "
+        "O prazo (%s min) esta em pedido_sem_aceite_min, no admin.</p>"
+        % (len(novos), "".join(linhas), minutos),
+    )
+    try:
+        ok = email_service.send_email(destino, assunto, html)
+        logger.info("[SEM ACEITE] e-mail de %d pedido(s): %s", len(novos),
+                    "enviado" if ok else "FALHOU")
+    except Exception:
+        logger.exception("[SEM ACEITE] falha ao enviar e-mail")
+
+
 def _rifa_cadastros_job() -> None:
     """Dá o número de boas-vindas a quem se cadastrou depois da campanha ligar.
 
@@ -1393,6 +1555,20 @@ def start_scheduler(app=None) -> None:
         misfire_grace_time=60,
     )
     logger.info("[SCHEDULER] Pedido parado na loja: a cada 2 minutos")
+    _scheduler.add_job(
+        func=_pedido_sem_aceite_job,
+        trigger="interval",
+        minutes=2,
+        id="pedido_sem_aceite",
+        name="Avisa o admin do pedido que a loja nunca aceitou",
+        replace_existing=True,
+        # Mesma cadencia do job irmao: o teto do envio e o UNIQUE de
+        # partner_push_log (um aviso por PEDIDO), nunca a frequencia daqui.
+        max_instances=1,
+        coalesce=True,
+        misfire_grace_time=60,
+    )
+    logger.info("[SCHEDULER] Pedido sem aceite: a cada 2 minutos")
     _dispatch_secs = int(os.environ.get("DISPATCH_TICK_SECONDS", "10"))
     _scheduler.add_job(
         func=_dispatch_tick_job,

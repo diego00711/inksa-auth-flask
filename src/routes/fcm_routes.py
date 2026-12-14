@@ -17,6 +17,21 @@ _TABLE_MAP = {
     'delivery': 'delivery_profiles',
 }
 
+# De ONDE o token veio. Existe porque o aviso de pedido novo só toca em dois
+# dos três casos, e até 14/12/2026 o banco não sabia distinguir:
+#
+#   'web-desktop' → toca (navegador fica na tela)
+#   'android'/'ios' → toca (canal `inksa_urgente`, criado pelo app)
+#   'web-mobile' → NÃO TOCA. O Android mata o navegador em segundo plano e o
+#                   canal de alerta nem existe fora do APK. É ESTE o grupo
+#                   que precisa baixar o app — e era o que ninguém conseguia
+#                   listar.
+#
+# Valor desconhecido não derruba o registro: vira NULL e o token grava do
+# mesmo jeito. Token que não grava é push que não chega; rótulo errado é só
+# uma linha estranha no admin.
+_PLATAFORMAS = {'android', 'ios', 'web-mobile', 'web-desktop'}
+
 
 @fcm_bp.route('/fcm-token', methods=['PATCH'])
 def update_fcm_token():
@@ -34,6 +49,9 @@ def update_fcm_token():
         data = request.get_json(silent=True) or {}
         fcm_token = data.get('fcm_token', '').strip()
         user_type = data.get('user_type', user_type_auth or '').strip().lower()
+        plataforma = (data.get('platform') or '').strip().lower() or None
+        if plataforma not in _PLATAFORMAS:
+            plataforma = None
 
         if not fcm_token:
             return jsonify({"error": "fcm_token e obrigatorio"}), 400
@@ -49,10 +67,26 @@ def update_fcm_token():
         with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
             # Tenta atualizar; se coluna nao existir, retorna graciosamente
             try:
-                cur.execute(
-                    f"UPDATE {table} SET fcm_token = %s WHERE user_id = %s",
-                    (fcm_token, user_id)
-                )
+                # Duas tentativas de propósito. A primeira grava plataforma e
+                # data; se o banco ainda não tiver essas colunas (migração
+                # fcm_platform.sql não aplicada), cai na segunda e grava só o
+                # token. O token é o que faz o push chegar — ele nunca pode
+                # deixar de ser gravado por causa de uma coluna de diagnóstico.
+                try:
+                    cur.execute(
+                        f"UPDATE {table} SET fcm_token = %s, fcm_platform = %s, "
+                        f"fcm_token_updated_at = NOW() WHERE user_id = %s",
+                        (fcm_token, plataforma, user_id)
+                    )
+                except psycopg2.errors.UndefinedColumn:
+                    conn.rollback()
+                    logger.warning(
+                        "fcm_platform ainda nao existe em %s - gravando so o token. "
+                        "Aplique migrations/fcm_platform.sql", table)
+                    cur.execute(
+                        f"UPDATE {table} SET fcm_token = %s WHERE user_id = %s",
+                        (fcm_token, user_id)
+                    )
                 if cur.rowcount == 0:
                     return jsonify({"error": "Perfil nao encontrado para o usuario autenticado"}), 404
                 conn.commit()

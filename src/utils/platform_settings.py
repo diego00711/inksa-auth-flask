@@ -189,6 +189,17 @@ _DEFAULTS: dict[str, Decimal] = {
     #
     # 1º: ainda em "aceito" depois disto → "toque em Preparando".
     "pedido_parado_min":            Decimal("10"),
+    # PEDIDO QUE A LOJA NUNCA ACEITOU — o degrau ANTES dos dois acima.
+    #
+    # Os de cima contam de `accepted_at` e por isso não enxergam o pedido que
+    # ficou em `pending`: pra eles ele nem existe. Em 13/12/2026 o #1045 passou
+    # 29 minutos parado assim, em silêncio absoluto — nem a loja, nem o admin,
+    # nem o cliente foram avisados — e o cliente cancelou sozinho.
+    #
+    # Este conta de `created_at`, e o aviso vai pro ADMIN por e-mail, não pra
+    # loja: a loja que deixa pedido morrer é justamente a que não ouve push
+    # (celular com o painel pelo site — ver fcm_platform). 0 desliga.
+    "pedido_sem_aceite_min":        Decimal("8"),
     # OFERTA ANTECIPADA — chamar o entregador ANTES da comida ficar pronta.
     #
     # Até 12/12/2026 a corrida só era ofertada no "Pronto", então a perna de
@@ -403,6 +414,7 @@ def _normalize(rows: list[tuple[str, str]]) -> dict[str, Decimal]:
               # ⚠️ Os dois de pedido parado TAMBEM precisam estar aqui, pelo
               # mesmo motivo do pickup_commission_factor acima.
               "pedido_parado_min", "pedido_sem_pronto_min", "oferta_antecipada_min",
+              "pedido_sem_aceite_min",
               "referral_enabled", "referral_reward_brl", "referral_min_order_brl",
               "referral_validity_days", "referral_monthly_cap",
               "referral_welcome_min_brl"):

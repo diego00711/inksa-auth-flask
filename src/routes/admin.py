@@ -3899,6 +3899,12 @@ def pedidos_finalizados():
              LIMIT 200
         """, (list(estados),))
 
+        def _painel_de(p):
+            return {
+                'android': 'app', 'ios': 'app',
+                'web-desktop': 'pc', 'web-mobile': 'celular-web',
+            }.get(p)
+
         def monta(r):
             return {
                 "id": str(r["id"]),
@@ -4454,6 +4460,11 @@ def lojas_agora():
                    rp.hours_auto,
                    rp.delivery_type,
                    rp.last_heartbeat,
+                   -- ONDE o parceiro recebe o aviso de pedido novo. 'web-mobile'
+                   -- e o unico caso em que o aviso NAO TOCA (o Android mata o
+                   -- navegador em segundo plano), e ate 14/12/2026 nao havia
+                   -- como listar quem estava nesse grupo.
+                   rp.fcm_platform,
                    (SELECT COUNT(*) FROM menu_items mi
                      WHERE mi.restaurant_id = rp.id)::int AS itens,
                    ROUND(EXTRACT(EPOCH FROM (NOW() - rp.last_heartbeat)) / 3600)::int
@@ -4473,6 +4484,13 @@ def lojas_agora():
                 "itens": _safe_int(r.get("itens")),
                 "horas_sem_painel": (None if r.get("horas_sem_painel") is None
                                      else _safe_int(r.get("horas_sem_painel"))),
+                # painel: 'app' | 'pc' | 'celular-web' | None (nunca registrou).
+                # Traduzido aqui, e nao na tela, pra que qualquer consumidor da
+                # rota leia a mesma palavra.
+                "painel": _painel_de(r.get("fcm_platform")),
+                # O que decide se vale telefonar: quem esta em celular-web NAO
+                # OUVE o aviso de pedido novo, por mais que o push saia daqui.
+                "aviso_toca": r.get("fcm_platform") in ('android', 'ios', 'web-desktop'),
             }
 
         lojas = [monta(r) for r in linhas]
