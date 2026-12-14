@@ -76,6 +76,18 @@ def _safe_int(v, default=0):
     except Exception:
         return default
 
+def _painel_de(p):
+    """Onde o parceiro recebe o aviso de pedido novo, em uma palavra.
+
+    Fica no nivel do modulo de proposito: em 14/12/2026 esta funcao nasceu
+    aninhada dentro de outra rota e `lojas_agora` quebrou com NameError 500 —
+    o Python so acusa isso quando a rota e chamada, nao no import.
+    """
+    return {
+        'android': 'app', 'ios': 'app',
+        'web-desktop': 'pc', 'web-mobile': 'celular-web',
+    }.get(p)
+
 def _fetchval(conn, sql, params=None, default=None):
     params = params or ()
     try:
@@ -3898,12 +3910,6 @@ def pedidos_finalizados():
           ORDER BY o.created_at DESC
              LIMIT 200
         """, (list(estados),))
-
-        def _painel_de(p):
-            return {
-                'android': 'app', 'ios': 'app',
-                'web-desktop': 'pc', 'web-mobile': 'celular-web',
-            }.get(p)
 
         def monta(r):
             return {
