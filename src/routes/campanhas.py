@@ -370,6 +370,16 @@ def convite_do_parceiro():
         with conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
             cur.execute(_SQL_CONVITE, (auth_uid,))
             row = cur.fetchone()
+            # ⚠️ A TAXA DO PREMIO VEM DAQUI, NAO CRAVADA NA TELA.
+            # O premio e sempre "mais tempo de FUNDADOR" — nunca mais tempo da
+            # condicao atual. Em 14/12/2026 a tela dizia "3 meses a mais nesta
+            # condicao" e, lida por um Embaixador (que nao repassa NADA),
+            # prometia 3 meses de comissao zero. Promessa de graca, custo real.
+            cur.execute(
+                "SELECT key, value FROM platform_settings WHERE key = ANY(%s)",
+                (["commission_rate", "founding_partner_factor"],),
+            )
+            cfg = {k: v for k, v in cur.fetchall()}
         if not row:
             return jsonify({"status": "error", "message": "Perfil não encontrado."}), 404
 
@@ -382,6 +392,16 @@ def convite_do_parceiro():
 
         novos = int(d.get('clientes_novos') or 0)
         premios = novos // CLIENTES_POR_PREMIO
+
+        # Comissao cheia x a do Fundador (metade, por padrao). Se a leitura
+        # falhar manda None: a tela entao fala em "desconto de Parceiro
+        # Fundador" sem citar numero, em vez de inventar um.
+        try:
+            cheia = float(cfg.get("commission_rate") or 15)
+            fator = float(cfg.get("founding_partner_factor") or 0.5)
+            taxa_fundador = round(cheia * fator, 2)
+        except (TypeError, ValueError):
+            cheia, taxa_fundador = None, None
 
         return jsonify({"status": "success", "data": {
             "disponivel": True,
@@ -396,6 +416,10 @@ def convite_do_parceiro():
             "meses_garantidos": premios * MESES_POR_PREMIO,
             "por_premio": CLIENTES_POR_PREMIO,
             "meses_premio": MESES_POR_PREMIO,
+            # A tela usa estes dois pra dizer "7,5% em vez de 15%" sem cravar
+            # numero nenhum no JSX.
+            "taxa_fundador_pct": taxa_fundador,
+            "taxa_cheia_pct": cheia,
             "fundador": bool(d.get('fundador')),
             "fundador_ate": (d['fundador_ate'].isoformat()
                              if d.get('fundador_ate') else None),
