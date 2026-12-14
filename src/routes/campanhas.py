@@ -306,6 +306,107 @@ SELECT COUNT(DISTINCT cp.id)::int           AS cadastros,
 """
 
 
+# ---------------------------------------------------------------------------
+# O CONVITE DO PARCEIRO
+# ---------------------------------------------------------------------------
+# Quantos clientes novos o parceiro precisa trazer pra ganhar mais tempo de
+# comissao reduzida, e quantos meses ele ganha. Decisao do Diego em 14/12/2026.
+#
+# Por que PRAZO e nao desconto: ate 31/12 a comissao ja e ZERO (Embaixador),
+# entao nao sobra o que descontar. Prazo nao custa caixa hoje - custa receita
+# futura, e a receita dos primeiros 108 dias foi R$ 8,50.
+CLIENTES_POR_PREMIO = 10
+MESES_POR_PREMIO = 3
+
+# ⚠️ CLIENTE NOVO = pessoa que se cadastrou pelo codigo do parceiro E JA TEVE
+# UM PEDIDO ENTREGUE. Os tres cortes do SQL abaixo existem cada um por um
+# motivo medido:
+#
+#   1. nao vale cadastro      - de 64 cadastros nossos, 60 nunca pediram. Contar
+#                               cadastro deixaria juntar 10 amigos num dia e
+#                               levar 3 meses sem gerar venda nenhuma.
+#   2. so pedido ENTREGUE     - senao da pra pedir e cancelar.
+#   3. COUNT(DISTINCT c.id)   - o Rodrigo sozinho fez 11 pedidos; isso e UM
+#                               cliente, nao onze.
+_SQL_CONVITE = """
+    SELECT rp.slug,
+           rp.restaurant_name,
+           rp.fundador,
+           rp.fundador_ate,
+           (SELECT COUNT(*)
+              FROM client_profiles c
+             WHERE c.origem_campanha = rp.slug)::int          AS cadastraram,
+           (SELECT COUNT(DISTINCT c.id)
+              FROM client_profiles c
+             WHERE c.origem_campanha = rp.slug
+               AND EXISTS (SELECT 1 FROM orders o
+                            WHERE o.client_id = c.id
+                              AND o.status = 'delivered'))::int AS clientes_novos
+      FROM restaurant_profiles rp
+     WHERE rp.user_id = %s
+"""
+
+
+@campanhas_bp.get('/parceiro/meu')
+def convite_do_parceiro():
+    """O que o painel do parceiro mostra: o codigo dele e o que ja rendeu.
+
+    Nao concede nada: e so o placar. A extensao do `fundador_ate` continua
+    sendo feita a mao pelo admin, de proposito - enquanto o numero de casos e
+    pequeno, um job que mexe sozinho na data de cobranca de parceiro e mais
+    risco do que ajuda.
+    """
+    auth_uid, user_type, error = get_user_id_from_token(request.headers.get('Authorization'))
+    if error:
+        return error
+    if user_type != 'restaurant':
+        return jsonify({"status": "error", "message": "Rota do parceiro."}), 403
+
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({"status": "error", "message": "DB indisponível"}), 503
+    try:
+        import psycopg2.extras
+        with conn, conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+            cur.execute(_SQL_CONVITE, (auth_uid,))
+            row = cur.fetchone()
+        if not row:
+            return jsonify({"status": "error", "message": "Perfil não encontrado."}), 404
+
+        d = dict(row)
+        slug = d.get('slug')
+        # Sem apelido nao ha link, e link quebrado e pior que bloco nenhum.
+        # Acontece so em loja recem-criada, ate o perfil salvar.
+        if not slug:
+            return jsonify({"status": "success", "data": {"disponivel": False}}), 200
+
+        novos = int(d.get('clientes_novos') or 0)
+        premios = novos // CLIENTES_POR_PREMIO
+
+        return jsonify({"status": "success", "data": {
+            "disponivel": True,
+            "codigo": slug,
+            # O link carrega o codigo E abre a loja dele: uma coisa so pra
+            # divulgar, senao ele teria que escolher entre medir e mostrar o
+            # proprio cardapio - e escolheria o cardapio, com razao.
+            "link": f"https://clientes.inksadelivery.com.br/{slug}?de={slug}",
+            "clientes_novos": novos,
+            "cadastraram": int(d.get('cadastraram') or 0),
+            "faltam": CLIENTES_POR_PREMIO - (novos % CLIENTES_POR_PREMIO),
+            "meses_garantidos": premios * MESES_POR_PREMIO,
+            "por_premio": CLIENTES_POR_PREMIO,
+            "meses_premio": MESES_POR_PREMIO,
+            "fundador": bool(d.get('fundador')),
+            "fundador_ate": (d['fundador_ate'].isoformat()
+                             if d.get('fundador_ate') else None),
+        }}), 200
+    except Exception:
+        logger.exception("campanha: falhei ao montar o convite do parceiro")
+        return jsonify({"status": "error", "message": "Erro interno"}), 500
+    finally:
+        conn.close()
+
+
 @campanhas_admin_bp.get('')
 @campanhas_admin_bp.get('/')
 @admin_required
