@@ -350,8 +350,9 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10,
                      - COALESCE(valor_repassado_restaurante,0)
                      - COALESCE(valor_repassado_entregador,0)
                    ELSE 0 END),0)                   AS unassigned,
-               COUNT(*) FILTER (WHERE NOT tem_rateio)::int AS no_split_count,
-               COALESCE(SUM(CASE WHEN tem_rateio THEN 0
+               COUNT(*) FILTER (WHERE NOT tem_rateio AND NOT dinheiro_sem_entregador)::int
+                                                        AS no_split_count,
+               COALESCE(SUM(CASE WHEN tem_rateio OR dinheiro_sem_entregador THEN 0
                                  ELSE total_amount END),0) AS no_split_amount
           FROM (
             SELECT total_amount, comissao_plataforma, margem_frete,
@@ -359,7 +360,16 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10,
                    (COALESCE(comissao_plataforma,0) <> 0
                     OR COALESCE(margem_frete,0) <> 0
                     OR COALESCE(valor_repassado_restaurante,0) <> 0
-                    OR COALESCE(valor_repassado_entregador,0) <> 0) AS tem_rateio
+                    OR COALESCE(valor_repassado_entregador,0) <> 0) AS tem_rateio,
+                   -- Dinheiro SEM entregador da plataforma = entrega propria ou
+                   -- retirada: o cliente pagou na mao da loja e nada passou pela
+                   -- Inksa. Zero nas quatro colunas e o valor CERTO, nao rateio
+                   -- que faltou. Sem este recorte o #1027 (Ka lanches, R$ 26,00)
+                   -- ficava para sempre no aviso "pedidos sem rateio" do painel,
+                   -- e o Diego conferia o mesmo pedido a cada vez que o via.
+                   -- O aviso continua valendo para todo o resto.
+                   (COALESCE(payment_method,'') = 'cash'
+                    AND delivery_id IS NULL) AS dinheiro_sem_entregador
               FROM {ORDERS_TABLE}
              WHERE status IN ('delivered','completed') AND {_JAN}
           ) t
