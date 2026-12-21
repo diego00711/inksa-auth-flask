@@ -61,16 +61,55 @@ def public_url(bucket, caminho):
     return f"{url}/storage/v1/object/public/{bucket}/{caminho.lstrip('/')}"
 
 
+# Extensões que este módulo aceita, e o tipo que ELE declara para cada uma.
+#
+# ⚠️ SVG NÃO ENTRA, por mais que seja imagem. SVG é XML e executa <script>
+# quando aberto direto no navegador — é imagem no nome e página no efeito.
+#
+# Em 21/12/2026 alguém de fora subiu, pela troca de foto de perfil, um
+# avatar_<id>.html de 65 bytes e dois .svg de 140, os três contendo
+# <script>alert(document.domain)</script>, e os três foram servidos pelos
+# baldes públicos. O upload aceitava qualquer coisa porque repassava o
+# content_type que o PRÓPRIO cliente mandava no cabeçalho.
+#
+# Daí as duas regras abaixo: a extensão tem que estar na lista, e o tipo é
+# DERIVADO dela, nunca aceito de quem envia. Só uma das duas não resolve —
+# extensão certa com tipo mentido, ou tipo certo com extensão .html, passa.
+_TIPO_POR_EXTENSAO = {
+    "jpg": "image/jpeg",
+    "jpeg": "image/jpeg",
+    "png": "image/png",
+    "webp": "image/webp",
+    "gif": "image/gif",
+}
+
+
 def upload(bucket, caminho, conteudo, content_type=None, upsert=True):
     """Sobe bytes e devolve a URL pública. Levanta em caso de falha.
 
     `upsert=True` por padrão: reenviar o mesmo caminho substitui em vez de
     estourar 409. Quem chama aqui está salvando a foto de um item — se a
     pessoa tentar de novo depois de um erro de rede, tem que funcionar.
+
+    Aceita só imagem, pela lista de _TIPO_POR_EXTENSAO. O `content_type` que
+    o chamador passa é IGNORADO na decisão: serve no máximo para o log. Todos
+    os cinco pontos que chamam esta função sobem foto (avatar do cliente, do
+    entregador, logo, imagem de item e banner), então a lista não aperta
+    nenhum uso legítimo de hoje.
     """
     url, chave = _base_e_chave()
     caminho = caminho.lstrip("/")
     destino = f"{url}/storage/v1/object/{bucket}/{caminho}"
+
+    _ext = caminho.rsplit(".", 1)[-1].lower() if "." in caminho else ""
+    _tipo_real = _TIPO_POR_EXTENSAO.get(_ext)
+    if not _tipo_real:
+        logger.warning("storage: upload recusado em %s/%s (extensão %r, "
+                       "tipo declarado %r)", bucket, caminho, _ext, content_type)
+        raise ValueError(
+            "Tipo de arquivo não permitido. Envie uma imagem "
+            f"({', '.join(sorted(set(_TIPO_POR_EXTENSAO)))})."
+        )
 
     cabecalhos = {
         # A chave vai INTEIRA e AGORA, não herdada de sessão nenhuma.
@@ -78,9 +117,9 @@ def upload(bucket, caminho, conteudo, content_type=None, upsert=True):
         "Authorization": f"Bearer {chave}",
         "apikey": chave,
         "x-upsert": "true" if upsert else "false",
+        # Derivado da extensão, nunca o que veio de fora.
+        "Content-Type": _tipo_real,
     }
-    if content_type:
-        cabecalhos["Content-Type"] = content_type
 
     r = requests.post(destino, data=conteudo, headers=cabecalhos, timeout=_TIMEOUT)
     if r.status_code >= 400:
