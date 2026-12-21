@@ -239,6 +239,31 @@ def client_checkout_benefits(client_id):
     b = st["current"].get("benefits") or {}
     order_number = int(st["activity"]) + 1
     free = bool(b.get("free_delivery_always"))
+
+    # ─── FRETE GRÁTIS: "A CADA N" vs "A PARTIR DO N" ────────────────────────
+    # São regras MUITO diferentes, e a segunda já custou caro (21/12/2026).
+    #
+    # `free_delivery_from_nth` é um PISO: passou do Nº pedido do mês, TODOS os
+    # seguintes saem de graça até virar o mês. O nível Ouro estava em 10; o
+    # melhor cliente da casa bateu os 10 no dia 12/12 e os 3 pedidos seguintes
+    # vieram sem frete — R$ 30,57 em 6 dias, num mês que ia fechar em −R$ 51.
+    # Quanto MAIS o melhor cliente pedia, mais se perdia: o inverso de um
+    # programa de fidelidade. O rótulo no admin estava correto ("a partir do"),
+    # mas lê-se facilmente como "a cada".
+    #
+    # `free_delivery_every_nth` é o PRÊMIO PERIÓDICO que se quer de fato: um
+    # frete grátis a cada N pedidos (o 15º, o 30º...). O custo por ciclo é
+    # previsível — um frete — em vez de crescer sem teto com o apetite do
+    # cliente.
+    #
+    # Precedência: `always` > `every_nth` > `from_nth` (legado, mantido para não
+    # quebrar nível antigo que ainda o use).
+    if not free and b.get("free_delivery_every_nth") is not None:
+        try:
+            every = int(b["free_delivery_every_nth"])
+            free = every > 0 and order_number % every == 0
+        except (TypeError, ValueError):
+            pass
     if not free and b.get("free_delivery_from_nth") is not None:
         try:
             free = order_number >= int(b["free_delivery_from_nth"])

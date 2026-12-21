@@ -39,6 +39,10 @@ def _render_benefits(benefits):
     out = []
     if b.get("free_delivery_always"):
         out.append("Frete grátis em todos os pedidos")
+    elif b.get("free_delivery_every_nth"):
+        # Prêmio periódico (o 15º, o 30º...). Ver o comentário em utils/club.py
+        # sobre por que isto NÃO é a mesma coisa que "a partir do Nº".
+        out.append(f"1 frete grátis a cada {int(b['free_delivery_every_nth'])} pedidos")
     elif b.get("free_delivery_from_nth"):
         out.append(f"Frete grátis a partir do {int(b['free_delivery_from_nth'])}º pedido do mês")
     if b.get("subtotal_discount_pct"):
