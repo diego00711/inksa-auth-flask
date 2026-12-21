@@ -77,10 +77,14 @@ def get_dashboard_stats():
             # ✅ GANHOS E ENTREGAS DE HOJE (fuso de São Paulo — com DATE(created_at)
             # em UTC uma entrega das 22h caía no dia seguinte e "hoje" mentia)
             logger.info(f"🔍 Buscando entregas de hoje para profile_id: {profile_id}")
+            # ⚠️ `distance_km` vem JUNTO, na mesma consulta, de propósito: o app
+            # roda nos EUA e o banco em SP, ~177ms por ida — uma consulta a mais
+            # só pra somar quilômetros não se paga. Ver [[inksa-anatomia-da-latencia]].
             cur.execute("""
                 SELECT
                     COALESCE(COUNT(id), 0) as count,
-                    COALESCE(SUM(COALESCE(valor_repassado_entregador, delivery_fee)), 0) as total
+                    COALESCE(SUM(COALESCE(valor_repassado_entregador, delivery_fee)), 0) as total,
+                    COALESCE(SUM(delivery_distance_km), 0) as distance_km
                 FROM orders
                 WHERE delivery_id = %s
                 AND status IN ('delivered', 'delivery_failed')
@@ -92,8 +96,25 @@ def get_dashboard_stats():
             if today_stats:
                 response_data["todayDeliveries"] = today_stats['count']
                 response_data["todayEarnings"] = float(today_stats['total'])
+                # ✅ 21/12/2026 — O "RODOU" DO PAINEL ERA SEMPRE 0,0 km.
+                # `delivery_profiles.distance_today` é outro contador morto, na
+                # mesma família de `total_deliveries` e `rating` logo abaixo:
+                # existia na tabela, era LIDO aqui, e NENHUMA linha do backend
+                # jamais escrevia nele (conferido: só 2 ocorrências no projeto
+                # inteiro, ambas de leitura). Os 8 entregadores tinham 0,00.
+                # O Diego usou o app e desconfiou — "tem km rodado e eu acho
+                # que não puxa". Estava certo.
+                # Agora sai da fonte: `orders.delivery_distance_km`, que está
+                # preenchida em 100% dos pedidos entregues (média 4,76 km).
+                # ⚠️ É a distância LOJA→CLIENTE, uma perna. O entregador roda
+                # duas (ele→loja→cliente), e a ida até a loja ninguém registra:
+                # não há posição dele no instante do aceite. Então este número
+                # é PISO, não total. Não inventamos fator nenhum pra engordá-lo:
+                # número torto é pior que número faltando.
+                response_data["distanceToday"] = float(today_stats['distance_km'] or 0.0)
                 logger.info(f"💰 Ganhos hoje: R$ {response_data['todayEarnings']:.2f}")
                 logger.info(f"📦 Entregas hoje: {response_data['todayDeliveries']}")
+                logger.info(f"🛵 Rodou hoje: {response_data['distanceToday']:.1f} km")
 
             # ✅ TOTAL DE ENTREGAS (desde o início) + AVALIAÇÃO MÉDIA — AO VIVO.
             # delivery_profiles.total_deliveries e .rating existem mas NUNCA são
