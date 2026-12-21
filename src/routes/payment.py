@@ -570,6 +570,85 @@ def _excede_limite_de_itens(restaurant_id, itens):
         return False, None
 
 
+def _falta_contato_ou_destino(client_profile_id, dados, eh_retirada):
+    """(True, mensagem) quando o pedido não tem como ser achado nem confirmado.
+
+    Nasceu em 21/12/2026. Alguém de fora abriu 9 contas com e-mail descartável
+    e fechou 3 pedidos em dinheiro de R$ 47,90 no Burguer recanto, todos para
+    "Rua das Flores, 100, Centro". O motoboy saiu, rodou e voltou sem entregar:
+    a rua existe em Lages, mas fica na ÁREA INDUSTRIAL, não no Centro — e a
+    loja não tinha nenhum telefone para ligar e confirmar. Quem pagou a comida
+    e a viagem foi o parceiro.
+
+    Duas exigências, e as duas valem para TODO pedido:
+
+    1. CONTATO. 37 dos 71 clientes não tinham telefone nenhum no cadastro.
+       Pedido em dinheiro sem telefone é entrega às cegas: se o endereço
+       falhar, não há para quem ligar. Exigimos 10 ou 11 dígitos (fixo ou
+       celular com DDD) e recusamos número de um dígito só repetido, que é o
+       formato preferido de quem está inventando ("99999999999").
+
+    2. DESTINO. Endereço escrito não basta — foi exatamente o que falhou aqui.
+       Só passa com COORDENADA, que é o que o entregador de fato segue. Zero
+       não conta como coordenada: zero não é nulo, e já deixou loja invisível
+       por 13 dias neste mesmo banco. Também recusamos coordenada fora do
+       Brasil, que denuncia dado forjado ou unidade trocada.
+
+       Na RETIRADA não se exige destino: quem se desloca é o cliente. Mas o
+       contato continua valendo, porque a loja precisa avisar que ficou pronto.
+
+    Fail-OPEN de propósito: se a consulta ao perfil falhar, deixa passar e
+    registra. Esta função protege contra pedido mal-formado, não contra o
+    banco estar fora do ar — barrar venda legítima por instabilidade nossa
+    custa mais caro que o problema que ela resolve.
+    """
+    import re
+
+    # 1) CONTATO
+    try:
+        _r = (supabase_client.table('client_profiles')
+                 .select('phone')
+                 .eq('id', str(client_profile_id))
+                 .limit(1).execute())
+        _tel_cru = (_r.data[0].get('phone') if _r.data else None) or ''
+    except Exception as e:
+        logging.warning("⚠️ Não deu pra conferir o contato de %s: %s",
+                        client_profile_id, e)
+        return False, None
+
+    _dig = re.sub(r'\D', '', str(_tel_cru))
+    if len(_dig) not in (10, 11) or len(set(_dig)) == 1:
+        return True, ("Para fechar o pedido, cadastre um telefone com DDD no seu "
+                      "perfil. A loja precisa dele para confirmar a entrega.")
+
+    # 2) DESTINO — só para quem recebe em casa.
+    if eh_retirada:
+        return False, None
+
+    if not str(dados.get('delivery_address') or '').strip():
+        return True, ("Escolha um endereço de entrega antes de finalizar o pedido.")
+
+    try:
+        _lat = float(dados.get('client_latitude'))
+        _lng = float(dados.get('client_longitude'))
+    except (TypeError, ValueError):
+        return True, ("Não conseguimos localizar seu endereço no mapa. Abra o "
+                      "endereço e confirme o ponto antes de finalizar.")
+
+    # Zero não é coordenada, é campo vazio que passou por número.
+    if _lat == 0 or _lng == 0:
+        return True, ("Não conseguimos localizar seu endereço no mapa. Abra o "
+                      "endereço e confirme o ponto antes de finalizar.")
+
+    # Caixa generosa do Brasil: pega o país inteiro e recusa o resto do mundo.
+    if not (-34.0 <= _lat <= 6.0 and -74.5 <= _lng <= -33.0):
+        logging.warning("⛔ Coordenada fora do Brasil no pedido: %s, %s", _lat, _lng)
+        return True, ("O endereço escolhido não parece válido. Selecione o "
+                      "endereço pelo mapa e tente de novo.")
+
+    return False, None
+
+
 def _abaixo_do_minimo(restaurant_id, subtotal_itens):
     """(True, mensagem) quando o pedido não alcança o pedido mínimo da loja.
 
@@ -742,6 +821,14 @@ def criar_preferencia_mercado_pago():
             logging.info(f"⛔ Pedido barrado por pedido mínimo: {_msg_min}")
             return jsonify({"erro": _msg_min, "error": _msg_min,
                             "error_code": "BELOW_MINIMUM_ORDER"}), 409
+
+        # 🔒 Trava: pedido tem que ter contato e destino achável (21/12/2026).
+        _sem, _msg_sem = _falta_contato_ou_destino(
+            client_profile_id, dados_pedido, _retirada)
+        if _sem:
+            logging.info(f"⛔ Pedido barrado por contato/destino: {_msg_sem}")
+            return jsonify({"erro": _msg_sem, "error": _msg_sem,
+                            "error_code": "MISSING_CONTACT_OR_DESTINATION"}), 409
 
         # 🆕 PASSO 1: CRIAR O PEDIDO NO BANCO PRIMEIRO!
         import uuid
@@ -1718,6 +1805,13 @@ def processar_pagamento_cartao():
             logging.info(f"⛔ Pedido (cartão) barrado por pedido mínimo: {_msg_min}")
             return jsonify({"erro": _msg_min, "error": _msg_min,
                             "error_code": "BELOW_MINIMUM_ORDER"}), 409
+
+        # ⚠️ MESMA trava do outro caminho, pelo mesmo motivo do comentário acima.
+        _sem, _msg_sem = _falta_contato_ou_destino(client_profile_id, d, _retirada_c)
+        if _sem:
+            logging.info(f"⛔ Pedido (cartão) barrado por contato/destino: {_msg_sem}")
+            return jsonify({"erro": _msg_sem, "error": _msg_sem,
+                            "error_code": "MISSING_CONTACT_OR_DESTINATION"}), 409
 
         # 1) Cria o pedido (aguardando pagamento)
         import uuid
