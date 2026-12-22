@@ -1,4 +1,5 @@
 import os
+import logging
 import traceback
 from datetime import datetime, timedelta
 from functools import wraps
@@ -858,13 +859,30 @@ def admin_delete_user(user_id):
                 "detail": str(auth_err),
             }), 502
 
+        ja_sumira_do_auth = False
         if resp.status_code not in (200, 204):
             body = resp.text or ""
             low = body.lower()
+            # JÁ TINHA SIDO APAGADO NO AUTH. Não é falha: é o trabalho já feito.
+            #
+            # Acontece sempre que alguém some com a conta por fora desta rota —
+            # pelo painel do Supabase ou por SQL. Em 21/12/2026 isso prendeu o
+            # admin: nove contas do ataque foram apagadas direto no auth.users,
+            # as linhas de public.users ficaram para trás, e cada clique em
+            # excluir batia aqui e voltava "Erro ao excluir usuário no serviço
+            # de autenticação" — erro vermelho para dizer que não havia nada a
+            # fazer. O Diego passou a noite tentando apagar o que já não existia.
+            #
+            # Seguir em frente é o certo: a linha órfã de public.users é
+            # justamente o que ele queria tirar da tela, e ela é apagada logo
+            # abaixo. Travar aqui deixa a sujeira na lista para sempre.
+            if resp.status_code == 404 or "user not found" in low:
+                ja_sumira_do_auth = True
+                logging.info("🧹 %s já não existia no Auth; limpando a linha local.", email)
             # Pedidos/registros financeiros vinculados (ex.: cash_payment_records
             # com ON DELETE NO ACTION) bloqueiam de propósito. O GoTrue devolve
             # 500 "Database error deleting user" nesses casos.
-            if (
+            elif (
                 "foreign key" in low
                 or "constraint" in low
                 or "database error deleting user" in low
@@ -877,19 +895,48 @@ def admin_delete_user(user_id):
                         "de excluir para preservar o histórico."
                     ),
                 }), 409
-            return jsonify({
-                "status": "error",
-                "message": "Erro ao excluir usuário no serviço de autenticação.",
-                "detail": f"HTTP {resp.status_code}: {body[:300]}",
-            }), 502
+            else:
+                return jsonify({
+                    "status": "error",
+                    "message": "Erro ao excluir usuário no serviço de autenticação.",
+                    "detail": f"HTTP {resp.status_code}: {body[:300]}",
+                }), 502
 
-        # Garante limpeza da linha em public.users caso não haja cascade nela
+        # Limpa a linha de public.users, que é a que o painel lista.
+        #
+        # ⚠️ ESTA FALHA NÃO PODE SER ENGOLIDA. Antes o except devolvia rollback
+        # calado, então uma linha que resistiu aqui saía do Auth, ficava na
+        # lista e o admin dizia "excluído com sucesso" — o usuário some, reaparece
+        # ao recarregar, e ninguém entende por quê. Dizer a verdade custa uma
+        # mensagem e evita a caça ao fantasma.
         try:
             with conn.cursor() as cur:
                 cur.execute("DELETE FROM users WHERE id = %s", (str(user_id),))
             conn.commit()
-        except Exception:
-            conn.rollback()  # se já foi removido por cascade, ignora
+        except Exception as limpeza_err:
+            conn.rollback()
+            logging.error("⚠️ Auth limpo, mas public.users resistiu em %s: %s",
+                          user_id, limpeza_err)
+            log_admin_action_auto(
+                "DeleteUser",
+                f"Excluiu {email} no Auth; linha local resistiu (ID: {user_id})")
+            return jsonify({
+                "status": "error",
+                "message": (
+                    f"{email} foi removido do login, mas a linha dele não saiu da "
+                    "lista. Tente de novo; se insistir, é porque algum registro "
+                    "ainda aponta para ele."
+                ),
+                "detail": str(limpeza_err),
+            }), 500
+
+        if ja_sumira_do_auth:
+            log_admin_action_auto(
+                "DeleteUser", f"Removeu linha órfã de {email} (ID: {user_id})")
+            return jsonify({
+                "status": "success",
+                "message": f"{email} já não tinha login; a linha foi removida da lista.",
+            }), 200
 
         log_admin_action_auto("DeleteUser", f"Excluiu usuário {email} (ID: {user_id})")
         return jsonify({"status": "success", "message": f"Usuário {email} excluído com sucesso."}), 200
