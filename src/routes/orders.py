@@ -343,6 +343,14 @@ def handle_orders():
                        rp.logo_url as restaurant_logo,
                        cp.first_name as client_first_name,
                        cp.last_name as client_last_name,
+                       -- COMO FALAR COM O CLIENTE. O entregador e o admin já
+                       -- recebiam este campo; só o painel do parceiro não, e
+                       -- em 21/12/2026 isso custou caro: o Burguer recanto
+                       -- recebeu 3 pedidos falsos para um endereço que não
+                       -- existia no bairro informado, mandou o motoboy e não
+                       -- tinha para quem ligar. "Não tem contato de cliente",
+                       -- nas palavras do parceiro, enquanto o moto rodava.
+                       cp.phone as client_phone,
                        -- QUEM VEM BUSCAR. A coluna orders.deliveryman_name
                        -- existe mas nasce NULA (ninguém escreve nela), então o
                        -- parceiro não fazia ideia de quem ia aparecer no
