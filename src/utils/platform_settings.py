@@ -89,6 +89,41 @@ _DEFAULTS: dict[str, Decimal] = {
     #
     # Editavel no admin (Configuracoes > Taxas). 0 desliga.
     "courier_pickup_fee":         Decimal("2.50"),
+    # COLETA POR DISTANCIA (21/12/2026). A taxa fixa acima resolveu meia
+    # questao: ela paga a segunda perna, mas paga igual pra quem esta na porta
+    # da loja e pra quem atravessa a cidade. O entregador faz essa conta antes
+    # de aceitar, e recusa.
+    #
+    # Medido na corrida da Me Mimei de 18/12: frete 11,41 + coleta 2,50 =
+    # 13,91 de repasse. Quem ja estava na loja rodava 6,4 km e ganhava R$ 2,17
+    # por km; quem estava 6 km antes rodava 14,8 km pelo MESMO dinheiro e
+    # ganhava R$ 0,94. No limite do raio da moto, 15 km, dava R$ 0,51. O
+    # Fernando, que tambem roda pro iFood, apontou exatamente isso.
+    #
+    # Agora: coleta = base + por_km * km_ate_a_loja, limitada pelo teto.
+    # Com 1,00 + 1,00/km, quem esta a ~1 km recebe os mesmos 2,50 de antes;
+    # mais perto recebe menos, mais longe recebe mais. E o mesmo efeito de
+    # bolso coletivo que o iFood faz, sem precisar de tabela separada.
+    #
+    # ⚠️ `courier_pickup_fee` acima continua sendo usada, como PISO e como
+    # valor de quando nao se sabe a distancia — na criacao do pedido ainda nao
+    # existe entregador, entao nao existe km de coleta.
+    "courier_pickup_base_fee":    Decimal("1.00"),
+    "courier_pickup_per_km_fee":  Decimal("1.00"),
+    "courier_pickup_fee_max":     Decimal("12.00"),
+    # ESCALADA DA OFERTA. Quando ninguem aceita, o motor passa ao proximo
+    # entregador com o MESMO valor — e o segundo recusa pela mesma razao que o
+    # primeiro. A cada recusa o valor sobe um degrau, ate o teto.
+    #
+    # So custa dinheiro na corrida que ja estava morrendo: quem aceita de
+    # primeira nao gera degrau nenhum. E se calibra sozinho, porque quem diz
+    # qual e o preco certo e a rua, nao o chute de quem configurou.
+    #
+    # O numero de recusas sai de `orders.offer_passed_ids`, que o motor ja
+    # mantem — nao ha contador paralelo pra dessincronizar.
+    # Passo 0 desliga a escalada.
+    "courier_offer_bonus_step":   Decimal("2.00"),
+    "courier_offer_bonus_max":    Decimal("6.00"),
     # Raio de atendimento em km (chave já existente e editável no admin em
     # "Raio máximo de entrega"). O cliente só vê restaurantes dentro deste raio
     # dele, e o entregador só vê pedidos cujo restaurante está dentro deste raio
@@ -402,6 +437,11 @@ def _normalize(rows: list[tuple[str, str]]) -> dict[str, Decimal]:
               # courier_pickup_fee TAMBEM precisa estar aqui, pelo mesmo motivo
               # descrito acima — senao o admin salva e nada muda.
               "courier_pickup_fee",
+              # Coleta por distancia e escalada da oferta (21/12/2026): mesmo
+              # motivo, senao o admin salva e o servidor segue no default.
+              "courier_pickup_base_fee", "courier_pickup_per_km_fee",
+              "courier_pickup_fee_max",
+              "courier_offer_bonus_step", "courier_offer_bonus_max",
               # Capacidade e alcance por veículo, pelo mesmo motivo.
               "capacidade_kg_bike", "capacidade_kg_moto",
               "capacidade_kg_carro", "capacidade_kg_utilitario",
@@ -521,7 +561,81 @@ def invalidate_cache() -> None:
 # Domain helpers
 # ---------------------------------------------------------------------------
 
-def calculate_courier_payout(delivery_distance_km, delivery_fee=None) -> Decimal:
+def courier_pickup_amount(pickup_km=None) -> Decimal:
+    """Quanto vale a COLETA — a ida de onde o entregador esta ate a loja.
+
+    `pickup_km` e a distancia DE RUA (haversine ja multiplicado pelo fator),
+    nao a linha reta.
+
+    **Sem `pickup_km` devolve a taxa fixa `courier_pickup_fee`.** Esse caso e
+    a regra, nao a excecao: na criacao do pedido ainda nao existe entregador,
+    entao nao existe de-onde. O valor so vira variavel quando alguem aceita e
+    a gente sabe de onde ele saiu.
+
+    ⚠️ A TAXA FIXA E O PISO. Com base 1,00 + 1,00/km, quem esta a 300 m
+    receberia 1,30 — menos que os 2,50 de hoje. O iFood faz assim de proposito
+    (paga menos perto pra pagar mais longe, e o bolso se financia), mas isso
+    so funciona com corrida curta sobrando pra financiar a longa. Em 21/12/2026
+    a praca inteira tem 23 entregadores cadastrados e QUATRO que ja entregaram
+    alguma vez: nao ha bolso coletivo, e cortar o ganho de quem aparece e o
+    jeito mais rapido de ficar sem ninguem. Entao, hoje, ninguem recebe menos
+    do que ja recebia — so quem esta longe recebe mais.
+
+    Para ligar o modelo do iFood por inteiro depois, basta baixar
+    `courier_pickup_fee` no admin: o piso desce junto, sem deploy.
+    """
+    s = get_settings()
+    fixa = s["courier_pickup_fee"]
+    if pickup_km is None:
+        return fixa
+    try:
+        km = Decimal(str(pickup_km))
+    except (InvalidOperation, TypeError):
+        return fixa
+    if km < 0:
+        return fixa
+
+    valor = s["courier_pickup_base_fee"] + s["courier_pickup_per_km_fee"] * km
+    # Piso: a taxa fixa de hoje. Teto: trava contra coordenada errada —
+    # entregador com lat/lng furada ja apareceu a centenas de km daqui, e sem
+    # teto isso viraria repasse de tres digitos.
+    if valor < fixa:
+        valor = fixa
+    teto = s["courier_pickup_fee_max"]
+    if teto > 0 and valor > teto:
+        valor = teto
+    return valor.quantize(Decimal("0.01"))
+
+
+def courier_offer_bonus(recusas) -> Decimal:
+    """Quanto a oferta subiu por ninguem ter aceitado ainda.
+
+    `recusas` e quantos entregadores ja deixaram a oferta vencer — na pratica
+    `len(orders.offer_passed_ids)`. Derivar dali, em vez de guardar um contador
+    proprio, e de proposito: contador paralelo dessincroniza, e aqui o erro
+    apareceria como dinheiro a mais ou a menos no bolso de alguem.
+
+    Passo 0 desliga a escalada.
+    """
+    s = get_settings()
+    passo = s["courier_offer_bonus_step"]
+    if passo <= 0:
+        return Decimal("0.00")
+    try:
+        n = int(recusas or 0)
+    except (TypeError, ValueError):
+        return Decimal("0.00")
+    if n <= 0:
+        return Decimal("0.00")
+    valor = passo * n
+    teto = s["courier_offer_bonus_max"]
+    if teto > 0 and valor > teto:
+        valor = teto
+    return valor.quantize(Decimal("0.01"))
+
+
+def calculate_courier_payout(delivery_distance_km, delivery_fee=None,
+                             pickup_km=None, recusas=0) -> Decimal:
     """
     Calcula quanto o entregador recebe por uma entrega.
 
@@ -569,7 +683,8 @@ def calculate_courier_payout(delivery_distance_km, delivery_fee=None) -> Decimal
     # cliente mas não zera `delivery_fee` no pedido, porque quem banca é a
     # plataforma. A coleta continua paga ali — o entregador rodou igual.
     if fee > 0:
-        payout += s["courier_pickup_fee"]
+        payout += courier_pickup_amount(pickup_km)
+        payout += courier_offer_bonus(recusas)
 
     if payout < 0:
         payout = Decimal("0")

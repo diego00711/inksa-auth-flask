@@ -2710,6 +2710,32 @@ def get_available_orders():
                 )
                 params += [float(drv_lat), float(drv_lng), radius_km * 1000.0]
 
+            # A coluna da coleta precisa da posição do entregador, e os
+            # parâmetros do SELECT vêm ANTES dos do WHERE — por isso o prepend
+            # logo abaixo, e não um append como todo o resto daqui.
+            #
+            # Sem posição a coluna vira NULL literal, sem parâmetro nenhum:
+            # entregador sem lat/lng é caso real (o app nem sempre manda) e a
+            # oferta tem que continuar aparecendo, só que com o valor fixo.
+            if drv_lat is not None and drv_lng is not None:
+                _col_coleta = ("earth_distance(ll_to_earth(rp.latitude, rp.longitude), "
+                               "ll_to_earth(%s, %s)) / 1000.0")
+                params = [float(drv_lat), float(drv_lng)] + list(params)
+            else:
+                _col_coleta = "NULL"
+
+            from ..utils.platform_settings import (
+                calculate_courier_payout as _ccp_lista,
+                get_settings as _gs_disp)
+            # ⚠️ KeyError/TypeError e NADA ALEM DISSO. Um `except Exception`
+            # aqui engoliria ate NameError e deixaria o fator preso em 1,4 para
+            # sempre, ignorando o que o admin configurou — em silencio, que e
+            # exatamente como os campos inertes deste sistema costumam nascer.
+            try:
+                _fator_rua = float(_gs_disp()["road_distance_factor"])
+            except (KeyError, TypeError, ValueError):
+                _fator_rua = 1.4
+
             # CARGA: o pedido só aparece pra quem tem veículo que aguenta.
             #
             # Sem isto, 60 kg de ração eram oferecidos igualmente ao entregador
@@ -2775,6 +2801,13 @@ def get_available_orders():
                     COALESCE(o.total_amount_items, 0) AS total_amount_items,
                     COALESCE(o.delivery_fee, 0) AS delivery_fee,
                     COALESCE(o.valor_repassado_entregador, 0) AS valor_repassado_entregador,
+                    -- QUANTO ELE VAI RODAR ATE A LOJA, e quantos ja recusaram.
+                    -- Os dois entram no valor que a oferta mostra: sem isso a
+                    -- escalada existiria no pagamento e seria INVISIVEL na
+                    -- tela, e o entregador recusaria pelo mesmo numero de
+                    -- antes. Ver _estimar_ganho_da_oferta logo abaixo.
+                    {_col_coleta} AS km_coleta_reta,
+                    COALESCE(array_length(o.offer_passed_ids, 1), 0) AS recusas,
                     o.items,
                     o.status,
                     o.created_at,
@@ -2828,6 +2861,40 @@ def get_available_orders():
                     order_dict['delivery_fee'] = float(order_dict['delivery_fee'])
                 if order_dict.get('valor_repassado_entregador') is not None:
                     order_dict['valor_repassado_entregador'] = float(order_dict['valor_repassado_entregador'])
+
+                # ⚠️ O VALOR DA OFERTA É POR ENTREGADOR, não do pedido.
+                #
+                # `valor_repassado_entregador` foi gravado na criação, quando
+                # ninguém sabia quem ia pegar: ele embute a coleta FIXA e
+                # nenhuma escalada. Mostrar esse número aqui faria a escalada
+                # existir no pagamento e ser invisível na tela — o entregador
+                # recusaria pelo mesmo valor de antes e a corrida morreria do
+                # mesmo jeito, agora com a plataforma pagando mais por nada.
+                #
+                # Então o que vai pra tela é recalculado para ESTE entregador,
+                # com a distância dele até a loja e quantos já recusaram. É o
+                # mesmo cálculo que roda no aceite, com a mesma função: se os
+                # dois discordassem, a tela viraria promessa falsa.
+                try:
+                    _km_c = order_dict.pop('km_coleta_reta', None)
+                    _rec = int(order_dict.pop('recusas', 0) or 0)
+                    _km_rua = None
+                    if _km_c is not None and float(_km_c) >= 0:
+                        _km_rua = round(float(_km_c) * _fator_rua, 2)
+                    _ganho = float(_ccp_lista(
+                        order_dict.get('delivery_distance_km'),
+                        delivery_fee=float(order_dict.get('delivery_fee') or 0),
+                        pickup_km=_km_rua,
+                        recusas=_rec))
+                    order_dict['ganho_estimado'] = round(_ganho, 2)
+                    order_dict['km_ate_a_loja'] = _km_rua
+                    order_dict['oferta_reforcada'] = _rec > 0
+                except Exception as _e_ganho:
+                    # Nunca derruba a lista por causa do valor: sem a estimativa
+                    # o app cai no campo antigo, que continua sendo enviado.
+                    logger.warning("Falha ao estimar o ganho da oferta: %s", _e_ganho)
+                    order_dict.pop('km_coleta_reta', None)
+                    order_dict.pop('recusas', None)
 
                 # PORTE do pedido: quantas unidades o entregador vai carregar.
                 # Hoje ele aceita às cegas e só descobre o tamanho na porta da
@@ -3047,6 +3114,86 @@ def accept_order_by_delivery(order_id):
                 return jsonify({'error': 'Pedido já foi aceito por outro entregador'}), 409
 
             updated_order = dict(updated_row)
+
+            # ⚠️ É AQUI QUE A COLETA GANHA UM NÚMERO DE VERDADE.
+            #
+            # O repasse é calculado na CRIAÇÃO do pedido, quando ainda não
+            # existe entregador — logo, não existe "de onde ele saiu". Até
+            # 21/12/2026 a coleta era um valor fixo justamente por isso, e
+            # pagava igual a quem estava na porta da loja e a quem atravessava
+            # a cidade. O entregador faz essa conta antes de aceitar: na
+            # corrida da Me Mimei de 18/12, quem estava na loja ganhava R$ 2,17
+            # por km rodado e quem estava 6 km antes ganhava R$ 0,94 pelo mesmo
+            # dinheiro. Por isso entrava gente online e a corrida morria.
+            #
+            # No aceite a informação finalmente existe: sabemos quem aceitou e
+            # de onde. Então o valor é refeito aqui, DENTRO DA MESMA TRANSAÇÃO
+            # do aceite — se o recálculo falhar, o aceite inteiro volta atrás,
+            # em vez de o entregador sair para a rua achando que vai receber um
+            # valor que ninguém gravou.
+            #
+            # Mesma fórmula do motor de despacho (earth_distance sobre
+            # current_lat, com queda para latitude), senão o número que decide
+            # o pagamento discordaria do número que escolheu o entregador.
+            try:
+                from ..utils.platform_settings import (
+                    calculate_courier_payout as _ccp,
+                    get_settings as _gs_coleta)
+                cur.execute("""
+                    SELECT earth_distance(
+                               ll_to_earth(rp.latitude, rp.longitude),
+                               ll_to_earth(COALESCE(dp.current_lat, dp.latitude),
+                                           COALESCE(dp.current_lng, dp.longitude))
+                           ) / 1000.0 AS km_reta
+                      FROM orders o
+                      JOIN restaurant_profiles rp ON rp.id = o.restaurant_id
+                      JOIN delivery_profiles   dp ON dp.id = %s
+                     WHERE o.id = %s
+                       AND rp.latitude  IS NOT NULL AND rp.longitude IS NOT NULL
+                       AND COALESCE(dp.current_lat, dp.latitude)  IS NOT NULL
+                       AND COALESCE(dp.current_lng, dp.longitude) IS NOT NULL
+                """, (delivery_profile_id, str(order_id)))
+                _row_km = cur.fetchone()
+                _km_reta = float(_row_km['km_reta']) if _row_km and _row_km['km_reta'] is not None else None
+
+                # Sem posição não há coleta variável: cai no valor fixo, que é
+                # o comportamento de antes. Entregador sem lat/lng é caso REAL
+                # e frequente aqui — o app às vezes não manda — e isso não pode
+                # travar um aceite nem inventar distância.
+                _km_coleta = None
+                if _km_reta is not None and _km_reta >= 0:
+                    try:
+                        _fator = float(_gs_coleta()["road_distance_factor"])
+                    except (KeyError, TypeError, ValueError):
+                        _fator = 1.4
+                    _km_coleta = round(_km_reta * _fator, 2)
+
+                _recusas = len(updated_order.get('offer_passed_ids') or [])
+                _fee_ok = float(updated_order.get('delivery_fee') or 0)
+                _novo = float(_ccp(updated_order.get('delivery_distance_km'),
+                                   delivery_fee=_fee_ok,
+                                   pickup_km=_km_coleta,
+                                   recusas=_recusas))
+                cur.execute(
+                    "UPDATE orders SET valor_repassado_entregador = %s,"
+                    "                  margem_frete = %s"
+                    " WHERE id = %s",
+                    (round(_novo, 2), round(_fee_ok - _novo, 2), str(order_id)))
+                updated_order['valor_repassado_entregador'] = round(_novo, 2)
+                updated_order['margem_frete'] = round(_fee_ok - _novo, 2)
+                logger.info(
+                    "💰 Repasse de %s refeito no aceite: coleta a %s km, %s recusa(s) -> R$ %.2f",
+                    order_id, _km_coleta if _km_coleta is not None else "?", _recusas, _novo)
+            except Exception as _e_coleta:
+                # NÃO engole: o aceite inteiro volta atrás. Gravar a atribuição
+                # e perder o valor deixaria o entregador na rua por um número
+                # que ninguém sabe qual é — e isso se descobre no dia do
+                # repasse, tarde demais.
+                conn.rollback()
+                logger.error("⚠️ Falha ao refazer o repasse de %s no aceite: %s",
+                             order_id, _e_coleta, exc_info=True)
+                return jsonify({'error': 'Não foi possível confirmar o valor da corrida. Tente de novo.'}), 500
+
             conn.commit()
 
             # Normaliza tipos para JSON
