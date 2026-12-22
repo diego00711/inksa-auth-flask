@@ -2428,8 +2428,10 @@ def _run_dispatch_tick(cur, settings):
     for od in pending:
         passed = list(od['offer_passed_ids'] or [])
         # oferta expirou sem aceitar -> quem tinha a oferta "passou"
+        _passou_agora = False
         if od['offer_courier_id'] and od['offer_courier_id'] not in passed:
             passed.append(od['offer_courier_id'])
+            _passou_agora = True
 
         # ESCOLHA DO ENTREGADOR — nota composta.
         # Os filtros do WHERE são DUROS (raio, cooldown, cadastro): quem não
@@ -2555,9 +2557,14 @@ def _run_dispatch_tick(cur, settings):
                 """UPDATE orders
                       SET offer_courier_id = %s,
                           offer_expires_at = NOW() + make_interval(secs => %s),
-                          offer_passed_ids = %s::uuid[]
+                          offer_passed_ids = %s::uuid[],
+                          -- ⚠️ NAO zera junto com a lista acima: e exatamente
+                          -- esse o ponto. Ver a migracao
+                          -- add_offer_pass_count_to_orders.
+                          offer_pass_count = offer_pass_count + %s
                     WHERE id = %s""",
-                (cand['user_id'], offer_seconds, passed, od['id']),
+                (cand['user_id'], offer_seconds, passed,
+                 1 if _passou_agora else 0, od['id']),
             )
             # A oferta só serve se o dono souber que a tem. Ver a explicação
             # inteira em _avisar_dono_da_oferta.
@@ -2569,9 +2576,15 @@ def _run_dispatch_tick(cur, settings):
             cur.execute(
                 """UPDATE orders
                       SET offer_courier_id = NULL, offer_expires_at = NULL,
-                          offer_passed_ids = '{}'::uuid[]
+                          offer_passed_ids = '{}'::uuid[],
+                          -- A recusa que ACABOU de acontecer conta aqui tambem.
+                          -- Este e o caminho da noite vazia: a oferta vence e
+                          -- nao ha segundo candidato. Sem esta linha, o unico
+                          -- entregador da praca poderia recusar a noite toda
+                          -- sem o pedido valer um centavo a mais.
+                          offer_pass_count = offer_pass_count + %s
                     WHERE id = %s""",
-                (od['id'],),
+                (1 if _passou_agora else 0, od['id']),
             )
 
 
@@ -2807,7 +2820,7 @@ def get_available_orders():
                     -- tela, e o entregador recusaria pelo mesmo numero de
                     -- antes. Ver _estimar_ganho_da_oferta logo abaixo.
                     {_col_coleta} AS km_coleta_reta,
-                    COALESCE(array_length(o.offer_passed_ids, 1), 0) AS recusas,
+                    COALESCE(o.offer_pass_count, 0) AS recusas,
                     o.items,
                     o.status,
                     o.created_at,
@@ -2949,7 +2962,8 @@ def decline_order_by_delivery(order_id):
             cur.execute(
                 """UPDATE orders
                       SET offer_courier_id = NULL, offer_expires_at = NULL,
-                          offer_passed_ids = array_append(offer_passed_ids, %s::uuid)
+                          offer_passed_ids = array_append(offer_passed_ids, %s::uuid),
+                          offer_pass_count = offer_pass_count + 1
                     WHERE id = %s AND offer_courier_id = %s::uuid""",
                 (user_id, str(order_id), user_id),
             )
@@ -3168,7 +3182,7 @@ def accept_order_by_delivery(order_id):
                         _fator = 1.4
                     _km_coleta = round(_km_reta * _fator, 2)
 
-                _recusas = len(updated_order.get('offer_passed_ids') or [])
+                _recusas = int(updated_order.get('offer_pass_count') or 0)
                 _fee_ok = float(updated_order.get('delivery_fee') or 0)
                 _novo = float(_ccp(updated_order.get('delivery_distance_km'),
                                    delivery_fee=_fee_ok,
