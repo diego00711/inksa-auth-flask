@@ -1498,7 +1498,11 @@ def start_scheduler(app=None) -> None:
         # de cada deploy ainda mentindo. Repetir e inofensivo: este job so
         # escreve um booleano em quem ja venceu, nao avisa ninguem e nao tem
         # teto diario pra gastar -- rodar duas vezes da no mesmo que uma.
-        next_run_time=_dt.datetime.now() + _dt.timedelta(seconds=40),
+        # ⚠️ COM FUSO, de proposito. `datetime.now()` pelado devolve a hora do
+        # SERVIDOR, que no Render e UTC, e o APScheduler le esse naive como
+        # hora de America/Sao_Paulo -- o disparo "daqui a 40s" caia 3 HORAS
+        # na frente. Visto em 23/12/2026: o job subiu e nao rodou.
+        next_run_time=_dt.datetime.now(_scheduler.timezone) + _dt.timedelta(seconds=40),
     )
     logger.info("[SCHEDULER] Desativacao de cupons vencidos: a cada 60 minutos")
     _scheduler.add_job(
@@ -1529,7 +1533,10 @@ def start_scheduler(app=None) -> None:
         # re-arma este disparo: dois deploys no mesmo dia podem mandar dois
         # avisos pro mesmo parceiro. E o preco de nao criar tabela so pra
         # isso. Se um dia o ritmo de deploy subir, o teto tem que ir pro banco.
-        next_run_time=_dt.datetime.now() + _dt.timedelta(seconds=45),
+        # Mesmo conserto de fuso do job de cupons, ver la em cima. Aqui doia
+        # mais: este aviso existe pra chegar ENQUANTO a loja esta no horario
+        # dela, e saia 3 horas depois do que o comentario acima promete.
+        next_run_time=_dt.datetime.now(_scheduler.timezone) + _dt.timedelta(seconds=45),
     )
     logger.info("[SCHEDULER] Aviso de loja invisivel: a cada 30 minutos")
     _scheduler.add_job(
