@@ -1,5 +1,6 @@
 # src/routes/admin.py
 import os
+import unicodedata
 import re
 import uuid
 import csv
@@ -4800,7 +4801,8 @@ def admin_tv_mapa():
         with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
             cur.execute(f"""
                 SELECT id, restaurant_name AS nome, latitude, longitude,
-                       COALESCE(is_open,false) AS aberto
+                       COALESCE(is_open,false) AS aberto,
+                       COALESCE(NULLIF(TRIM(address_city),''),'') AS cidade
                   FROM {RESTAURANTS_TABLE}
                  WHERE COALESCE(approved,false) AND COALESCE(active,false)
                    AND latitude IS NOT NULL AND longitude IS NOT NULL
@@ -4809,6 +4811,7 @@ def admin_tv_mapa():
                 "id": str(r["id"]), "nome": r["nome"],
                 "lat": float(r["latitude"]), "lng": float(r["longitude"]),
                 "aberto": bool(r["aberto"]),
+                "cidade": r["cidade"] or "",
             } for r in cur.fetchall()]
 
             # current_lat/lng é a posição de agora; latitude/longitude é o
@@ -4822,7 +4825,8 @@ def admin_tv_mapa():
                 SELECT id, COALESCE(vehicle_type,'') AS veiculo,
                        COALESCE(current_lat, latitude)  AS lat,
                        COALESCE(current_lng, longitude) AS lng,
-                       COALESCE(is_available,false) AS disponivel
+                       COALESCE(is_available,false) AS disponivel,
+                       COALESCE(NULLIF(TRIM(address_city),''),'') AS cidade
                   FROM delivery_profiles
                  WHERE COALESCE(approved,false)
                    AND COALESCE(current_lat, latitude) IS NOT NULL
@@ -4833,6 +4837,7 @@ def admin_tv_mapa():
                 "id": str(r["id"]), "veiculo": (r["veiculo"] or "").lower(),
                 "lat": float(r["lat"]), "lng": float(r["lng"]),
                 "disponivel": bool(r["disponivel"]),
+                "cidade": r["cidade"] or "",
             } for r in cur.fetchall()]
 
             # Pedidos de hoje: os entregues viram brilho no mapa, os em curso
@@ -4841,6 +4846,7 @@ def admin_tv_mapa():
                 SELECT o.id, o.status, o.client_latitude AS clat, o.client_longitude AS clng,
                        r.latitude AS rlat, r.longitude AS rlng,
                        r.restaurant_name AS loja,
+                       COALESCE(NULLIF(TRIM(r.address_city),''),'') AS cidade,
                        o.total_amount AS valor, o.created_at
                   FROM {ORDERS_TABLE} o
                   LEFT JOIN {RESTAURANTS_TABLE} r ON r.id = o.restaurant_id
@@ -4887,6 +4893,7 @@ def admin_tv_mapa():
                     "lat": float(r["clat"]) + dlat,
                     "lng": float(r["clng"]) + dlng,
                     "loja": r["loja"] or "",
+                    "cidade": r["cidade"] or "",
                     "loja_lat": float(r["rlat"]) if r["rlat"] is not None else None,
                     "loja_lng": float(r["rlng"]) if r["rlng"] is not None else None,
                     "valor": _safe_float(r["valor"]),
@@ -4898,6 +4905,38 @@ def admin_tv_mapa():
         except Exception:
             raio = 15.0
 
+        # ── FILTRO DE CIDADE ────────────────────────────────────────────────
+        # Filtra AQUI, e não no SQL, por um motivo: o `resumo` logo abaixo é
+        # somado a partir destas listas. Filtrando a lista, os números do
+        # painel acompanham o mapa sozinhos. Se o filtro ficasse no SQL de
+        # cada consulta, bastaria esquecer um para a TV mostrar o mapa de uma
+        # cidade com o "vendido hoje" de todas — que é pior que não filtrar,
+        # porque ninguém desconfia de um número.
+        #
+        # A lista de cidades sai SEMPRE do conjunto inteiro, antes do corte:
+        # calculada depois, a cidade escolhida seria a única opção e não daria
+        # para voltar.
+        def _norm(s):
+            s = unicodedata.normalize("NFD", (s or "").strip().lower())
+            return "".join(c for c in s if unicodedata.category(c) != "Mn")
+
+        cidades = sorted({p["cidade"] for p in parceiros if p["cidade"]},
+                         key=_norm)
+        pedida = (request.args.get("cidade") or "").strip()
+        # Entregador sem address_city não pertence a cidade nenhuma e sumiria
+        # calado. O painel precisa dizer quantos ficaram de fora — ver
+        # `ocultos_sem_cidade` no retorno.
+        sem_cidade = sum(1 for e in entregadores if not e["cidade"])
+
+        if pedida and _norm(pedida) not in ("", "todas"):
+            alvo = _norm(pedida)
+            parceiros = [x for x in parceiros if _norm(x["cidade"]) == alvo]
+            entregadores = [x for x in entregadores if _norm(x["cidade"]) == alvo]
+            pedidos = [x for x in pedidos if _norm(x["cidade"]) == alvo]
+        else:
+            pedida = ""
+            sem_cidade = 0
+
         entregues = [p for p in pedidos if p["entregue"]]
 
         return jsonify({
@@ -4908,6 +4947,9 @@ def admin_tv_mapa():
                 "pedidos": pedidos,
                 "centro": _centro_do_mapa(parceiros, entregadores),
                 "raio_km": raio,
+                "cidades": cidades,
+                "cidade": pedida,
+                "ocultos_sem_cidade": sem_cidade,
                 "resumo": {
                     "abertos": sum(1 for p in parceiros if p["aberto"]),
                     "parceiros": len(parceiros),
