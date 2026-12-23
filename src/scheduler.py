@@ -107,6 +107,55 @@ def _run_payouts_job() -> None:
 # ---------------------------------------------------------------------------
 
 
+def _desativar_cupons_vencidos_job() -> None:
+    """Desliga `is_active` de cupom cuja `valid_until` ja passou.
+
+    O cliente NUNCA conseguiu usar um cupom vencido: `evaluate_coupon` barra
+    com "Este cupom expirou", e /disponiveis nem lista. O estrago era outro,
+    e so de informacao: `is_active` ficava `true` para sempre, entao o painel
+    do parceiro e o do admin mostravam como ATIVO um cupom morto, e qualquer
+    contagem de "cupons no ar" saia inflada. Em 23/12/2026 isso quase virou
+    propaganda: o post do Instagram ia prometer "4 cupons" quando um deles era
+    da Mister e tinha vencido em 30/10.
+
+    Nao e faxina de banco: e fazer a tela dizer a verdade. Por isso mexe so em
+    cupom com data VENCIDA -- cupom sem `valid_until` nao vence, e esgotado por
+    `max_uses` continua ligado de proposito, porque o dono pode aumentar o teto
+    e seguir usando o mesmo codigo.
+
+    ⚠️ Quem estender a `valid_until` para o futuro tem o cupom RELIGADO pelas
+    rotas de edicao (coupons_routes). Sem isso, este job seria uma armadilha:
+    o dono mudaria a data, veria o cupom salvo e ele seguiria morto.
+    """
+    from .utils.helpers import get_db_connection
+
+    conn = get_db_connection()
+    if not conn:
+        logger.warning("[SCHEDULER] Cupons vencidos: banco indisponivel")
+        return
+    try:
+        with conn, conn.cursor() as cur:
+            cur.execute("""
+                UPDATE public.coupons
+                   SET is_active = FALSE, updated_at = NOW()
+                 WHERE is_active
+                   AND valid_until IS NOT NULL
+                   AND valid_until < NOW()
+                RETURNING code
+            """)
+            desligados = [r[0] for r in cur.fetchall()]
+        if desligados:
+            logger.info("[SCHEDULER] Cupons vencidos desativados (%d): %s",
+                        len(desligados), ", ".join(desligados[:20]))
+    except Exception as e:
+        logger.error("[SCHEDULER] Falha ao desativar cupons vencidos: %s", e, exc_info=True)
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+
 def _expire_pending_payments_job() -> None:
     """Resolve pedidos parados em 'awaiting_payment' há mais de 30 minutos.
 
@@ -1433,6 +1482,19 @@ def start_scheduler(app=None) -> None:
     # O self-ping ainda dava gevent.Timeout de DNS (dois tracebacks vermelhos no
     # log). O Supabase segue protegido pelo GitHub Action
     # (.github/workflows/keep-alive.yml, a cada 6h, que bate no /api/health).
+    _scheduler.add_job(
+        func=_desativar_cupons_vencidos_job,
+        trigger="interval",
+        minutes=60,
+        id="cupons_vencidos",
+        name="Desativa cupons cuja validade passou",
+        replace_existing=True,
+        misfire_grace_time=600,
+        # 60 min, nao 5: ninguem consegue USAR um cupom vencido de qualquer
+        # jeito (evaluate_coupon barra). O que se conserta aqui e a tela dizer
+        # "ativo" sobre cupom morto, e isso aguenta uma hora de atraso.
+    )
+    logger.info("[SCHEDULER] Desativacao de cupons vencidos: a cada 60 minutos")
     _scheduler.add_job(
         func=_apply_opening_hours_job,
         trigger="interval",

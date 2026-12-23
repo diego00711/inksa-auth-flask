@@ -159,6 +159,30 @@ def _so_digitado(data):
     return bool(v)
 
 
+def _data_futura(valor):
+    """A `valid_until` que chegou aponta para o futuro?
+
+    Usado para RELIGAR cupom que o job do scheduler desativou por vencimento.
+    Sem isso, estender a validade seria uma armadilha silenciosa: o dono
+    mudaria a data, veria "salvo" e o cupom seguiria fora do ar.
+
+    Sem data (`None`) tambem conta como futuro: cupom sem `valid_until` nao
+    vence nunca, entao limpar a data e, na pratica, dizer que ele volta a valer.
+    """
+    if valor in (None, ''):
+        return True
+    try:
+        from datetime import datetime, timezone
+        s = str(valor).strip().replace('Z', '+00:00')
+        d = datetime.fromisoformat(s)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=timezone.utc)
+        return d > datetime.now(timezone.utc)
+    except Exception:
+        # Data que nao da pra ler nao autoriza religar nada.
+        return False
+
+
 def _limite_por_cliente(data):
     """Lê max_uses_per_client do corpo, tolerando o que os apps mandam.
 
@@ -719,6 +743,11 @@ def update_my_coupon(coupon_id):
         campos.append("max_uses_per_client = %s"); valores.append(_limite_por_cliente(data))
     if 'valid_until' in data:
         campos.append("valid_until = %s"); valores.append(data.get('valid_until') or None)
+        # Estendeu a validade pro futuro: religa. O parceiro nao tem botao de
+        # ativar/desativar nesta tela, entao sem isto o cupom que o scheduler
+        # desativou por vencimento ficaria morto para sempre.
+        if _data_futura(data.get('valid_until')):
+            campos.append("is_active = TRUE")
     if 'description' in data:
         campos.append("description = %s"); valores.append(data.get('description') or None)
     if 'discount_value' in data:
@@ -817,6 +846,10 @@ def admin_update_coupon(coupon_id):
         campos.append("max_uses_per_client = %s"); valores.append(_limite_por_cliente(data))
     if 'valid_until' in data:
         campos.append("valid_until = %s"); valores.append(data.get('valid_until') or None)
+        # Mesmo religamento da rota do parceiro, mas so quando o admin NAO
+        # disse o que quer de `is_active`: escolha explicita dele manda.
+        if 'is_active' not in data and _data_futura(data.get('valid_until')):
+            campos.append("is_active = TRUE")
     if 'is_active' in data:
         campos.append("is_active = %s"); valores.append(bool(data['is_active']))
     if 'somente_digitado' in data:
