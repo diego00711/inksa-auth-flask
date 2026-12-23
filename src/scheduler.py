@@ -1493,6 +1493,12 @@ def start_scheduler(app=None) -> None:
         # 60 min, nao 5: ninguem consegue USAR um cupom vencido de qualquer
         # jeito (evaluate_coupon barra). O que se conserta aqui e a tela dizer
         # "ativo" sobre cupom morto, e isso aguenta uma hora de atraso.
+        #
+        # Mas roda logo depois de subir, senao a tela passaria a primeira hora
+        # de cada deploy ainda mentindo. Repetir e inofensivo: este job so
+        # escreve um booleano em quem ja venceu, nao avisa ninguem e nao tem
+        # teto diario pra gastar -- rodar duas vezes da no mesmo que uma.
+        next_run_time=_dt.datetime.now() + _dt.timedelta(seconds=40),
     )
     logger.info("[SCHEDULER] Desativacao de cupons vencidos: a cada 60 minutos")
     _scheduler.add_job(
