@@ -496,6 +496,22 @@ def handle_orders():
                             "error_code": "NO_COURIER",
                         }), 409
 
+                # 🔒 Trava: pedido tem que ter contato e destino achável.
+                # Nasceu em payment.py em 21/12/2026 (fraude dos pedidos em
+                # dinheiro para "Rua das Flores, 100, Centro") e cobriu só os
+                # DOIS caminhos de lá. Este é o terceiro, e ficou aberto um dia
+                # inteiro — exatamente o buraco que o comentário acima avisa.
+                # A regra mora em utils/ para as três não poderem divergir.
+                from ..utils.pedido_valido import falta_contato_ou_destino
+                _sem, _msg_sem = falta_contato_ou_destino(
+                    client_profile['id'],
+                    {'delivery_address': data.get('delivery_address') or ''},
+                    _retirada_o)
+                if _sem:
+                    logger.info(f"⛔ Pedido barrado por contato/destino: {_msg_sem}")
+                    return jsonify({"error": _msg_sem, "erro": _msg_sem,
+                                    "error_code": "MISSING_CONTACT_OR_DESTINATION"}), 409
+
                 total_items = sum(item.get('price', 0) * item.get('quantity', 1) for item in data['items'])
                 # Retirada não tem frete: quem se desloca é o cliente.
                 delivery_fee = 0 if _retirada_o else data.get('delivery_fee', DEFAULT_DELIVERY_FEE)
