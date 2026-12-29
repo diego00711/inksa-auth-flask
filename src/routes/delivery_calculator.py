@@ -1,7 +1,6 @@
 
 from flask import Blueprint, request, jsonify
 from flask_cors import CORS
-import math
 import logging
 from ..utils.helpers import get_db_connection
 from ..utils.platform_settings import get_settings
@@ -9,6 +8,13 @@ from ..utils.platform_settings import get_settings
 # precisa dela também, e rota não é lugar de regra compartilhada.
 from ..utils.area_entrega import distancia_de_rua
 from ..utils.frete import faixas_validas
+
+# Configuração do logging
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+delivery_calculator_bp = Blueprint('delivery_calculator', __name__)
+CORS(delivery_calculator_bp)  # Habilita CORS para este blueprint
 
 
 @delivery_calculator_bp.before_request
