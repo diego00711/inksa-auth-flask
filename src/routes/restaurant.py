@@ -284,13 +284,22 @@ def handle_profile():
                 # ganha o botão — é literalmente a armadilha descrita acima, e
                 # ela já mordeu o accepts_cash.
                 'accepts_pickup',
-                'opening_hours', 'hours_auto'
+                'opening_hours', 'hours_auto',
+                # Faixas de frete da entrega própria. Normalizadas logo abaixo:
+                # o que chega do navegador não vai cru pro banco.
+                'delivery_fee_tiers'
             ]
             updates = {k: v for k, v in data.items() if k in allowed_fields}
 
             # Raio da entrega própria: campo em branco = sem limite próprio
             # (vale o raio da plataforma). String vazia iria pro banco como ''
             # e quebraria o NUMERIC.
+            # Faixas de frete: lista vazia ou sem nada aproveitável vira NULL,
+            # que faz o cálculo voltar para a taxa fixa.
+            if 'delivery_fee_tiers' in updates:
+                from ..utils.frete import faixas_validas as _fv
+                updates['delivery_fee_tiers'] = _fv(updates['delivery_fee_tiers']) or None
+
             if 'own_delivery_radius_km' in updates:
                 _r = updates['own_delivery_radius_km']
                 try:

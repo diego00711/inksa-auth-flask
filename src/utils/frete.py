@@ -24,6 +24,46 @@ def _num(v, default=0.0):
         return default
 
 
+def faixas_validas(tiers):
+    """Faixas de frete da entrega propria, normalizadas e em ordem de distancia.
+
+    Formato: [{"ate_km": 3, "valor": 8}, ...]. Qualquer coisa que nao de pra usar
+    vira [], e quem chama cai na taxa fixa em vez de quebrar.
+    """
+    if not isinstance(tiers, list):
+        return []
+    faixas = []
+    for f in tiers:
+        if not isinstance(f, dict):
+            continue
+        ate_km = _num(f.get('ate_km'), -1)
+        valor = _num(f.get('valor'), -1)
+        if ate_km <= 0 or valor < 0:
+            continue
+        faixas.append({'ate_km': ate_km, 'valor': valor})
+    return sorted(faixas, key=lambda f: f['ate_km'])
+
+
+def frete_por_faixa(tiers, distancia_km):
+    """Frete da faixa que cobre essa distancia. Devolve (valor, metodo).
+
+    (None, None) quando a loja nao tem faixas utilizaveis, quando a distancia
+    nao da pra calcular, ou quando ela passa da ultima faixa. Quem chama decide
+    o que fazer: a cotacao recusa o endereco, o fechamento mantem a taxa fixa.
+
+    Mora aqui pelo mesmo motivo do calcular_frete: a cotacao do carrinho e a
+    validacao do fechamento TEM que dar o mesmo numero. Se a loja cobra por
+    faixa e so a cotacao souber disso, o cliente ve um preco e paga outro.
+    """
+    faixas = faixas_validas(tiers)
+    if not faixas or distancia_km is None:
+        return (None, None)
+    faixa = next((f for f in faixas if distancia_km <= f['ate_km']), None)
+    if faixa is None:
+        return (None, None)
+    return (round(faixa['valor'], 2), 'Faixa da loja: ate %g km' % faixa['ate_km'])
+
+
 def calcular_frete(distancia_km, peso_kg=0, settings=None):
     """Frete da plataforma em R$, e o texto que explica a conta.
 

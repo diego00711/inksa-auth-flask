@@ -238,11 +238,11 @@ def _frete_do_servidor(dados_pedido):
         return (None, None)
     try:
         from ..utils.area_entrega import distancia_de_rua as _percurso
-        from ..utils.frete import calcular_frete
+        from ..utils.frete import calcular_frete, frete_por_faixa
         from ..utils.platform_settings import get_settings
 
         r = supabase_client.table('restaurant_profiles').select(
-            'latitude, longitude, delivery_type, delivery_fee'
+            'latitude, longitude, delivery_type, delivery_fee, delivery_fee_tiers'
         ).eq('id', str(rid)).limit(1).execute()
         if not r.data:
             return (None, None)
@@ -251,6 +251,17 @@ def _frete_do_servidor(dados_pedido):
         # Entrega própria: a taxa é da LOJA, não da plataforma. O valor dela é
         # autoritativo do mesmo jeito — só não passa pela fórmula.
         if (loja.get('delivery_type') or 'platform') == 'own':
+            # A loja pode cobrar por faixa de distância. Se cobra, o fechamento
+            # tem que usar a MESMA faixa que o carrinho usou — senão o servidor
+            # sobrescreve com a taxa fixa e o cliente paga um valor diferente do
+            # que viu. Fora das faixas, vale a taxa fixa, como sempre.
+            _tiers = loja.get('delivery_fee_tiers')
+            if _tiers:
+                _d = _percurso(loja.get('latitude'), loja.get('longitude'),
+                               cli_lat, cli_lng, get_settings())
+                _v, _ = frete_por_faixa(_tiers, _d)
+                if _v is not None:
+                    return (_v, _d)
             taxa = loja.get('delivery_fee')
             return (round(float(taxa), 2) if taxa not in (None, '') else None, None)
 

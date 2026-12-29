@@ -8,30 +8,8 @@ from ..utils.platform_settings import get_settings
 # A conta do percurso mora em utils/area_entrega: o fechamento do pedido
 # precisa dela também, e rota não é lugar de regra compartilhada.
 from ..utils.area_entrega import distancia_de_rua
+from ..utils.frete import faixas_validas
 
-# Configuração do logging
-logging.basicConfig(level=logging.INFO)
-logger = logging.getLogger(__name__)
-
-delivery_calculator_bp = Blueprint('delivery_calculator', __name__)
-CORS(delivery_calculator_bp)  # Habilita CORS para este blueprint
-
-def haversine_distance(lat1, lon1, lat2, lon2):
-    """Calcula a distância entre duas coordenadas usando a fórmula de Haversine"""
-    R = 6371  # Raio da Terra em km
-    lat1_rad = math.radians(lat1)
-    lon1_rad = math.radians(lon1)
-    lat2_rad = math.radians(lat2)
-    lon2_rad = math.radians(lon2)
-    
-    dlon = lon2_rad - lon1_rad
-    dlat = lat2_rad - lat1_rad
-    
-    a = math.sin(dlat / 2)**2 + math.cos(lat1_rad) * math.cos(lat2_rad) * math.sin(dlon / 2)**2
-    c = 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
-    distance = R * c
-    
-    return distance
 
 @delivery_calculator_bp.before_request
 def handle_preflight():
@@ -115,7 +93,7 @@ def _dados_do_restaurante(restaurant_id):
         with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
             cur.execute("""
                 SELECT latitude, longitude, delivery_type, delivery_fee,
-                       restaurant_name, own_delivery_radius_km
+                       restaurant_name, own_delivery_radius_km, delivery_fee_tiers
                   FROM public.restaurant_profiles
                  WHERE id = %s::uuid
             """, (str(restaurant_id),))
@@ -186,15 +164,26 @@ def calculate_delivery_fee():
 
         # Calcular taxa baseada no tipo de entrega
         if delivery_type == 'own':
-            # Restaurante faz própria entrega: taxa FIXA, não muda com a
-            # distância. Justamente por isso o raio dele é uma trava de dinheiro
-            # — sem ela, um pedido a 30 km continuaria custando o mesmo pra ele.
+            # Restaurante faz própria entrega. A taxa é fixa, a menos que a loja
+            # tenha cadastrado faixas por distância (mais abaixo). Com taxa fixa o
+            # raio é uma trava de dinheiro — sem ela, um pedido a 30 km continuaria
+            # custando o mesmo pra ele.
             # A listagem já esconde a loja fora do raio, mas link direto pro
             # cardápio pula a listagem; aqui é a barreira que vale.
             raio = restaurant_data.get('own_delivery_radius_km')
             r_lat = restaurant_data.get('latitude')
             r_lon = restaurant_data.get('longitude')
-            if raio and r_lat and r_lon:
+
+            # A loja pode cobrar por faixa de distância em vez de um valor único.
+            # A última faixa é também um teto de área: ela diz até onde a loja vai.
+            # Com raio declarado também, vale o MENOR dos dois, pela mesma razão de
+            # sempre — o teto mais apertado é o que a loja consegue cumprir.
+            faixas = faixas_validas(restaurant_data.get('delivery_fee_tiers'))
+            teto = faixas[-1]['ate_km'] if faixas else None
+            if raio:
+                teto = float(raio) if teto is None else min(teto, float(raio))
+
+            if teto and r_lat and r_lon:
                 # Entrega própria: o raio da loja também passa a valer sobre
                 # o percurso, não sobre a linha reta. Senão a loja diz "atendo
                 # até 3 km" e o entregador dela roda 4,2.
@@ -202,22 +191,35 @@ def calculate_delivery_fee():
                     float(r_lat), float(r_lon),
                     float(client_latitude), float(client_longitude)
                 )
-                if distance_km > float(raio):
+                if distance_km > teto:
                     logger.info(
-                        f"Fora do raio próprio: {distance_km:.2f} km > {float(raio):.2f} km")
+                        f"Fora do raio próprio: {distance_km:.2f} km > {teto:.2f} km")
                     return jsonify({
                         "status": "error",
                         "error": "fora_da_area",
                         "message": (
                             f"{restaurant_data.get('restaurant_name') or 'Esta loja'} entrega "
-                            f"até {float(raio):.0f} km e seu endereço está a "
+                            f"até {teto:.0f} km e seu endereço está a "
                             f"{distance_km:.1f} km."
                         ),
                     }), 200
 
-            delivery_fee = float(restaurant_data.get('delivery_fee', 0.0))
-            calculation_method = "Taxa fixa do restaurante"
-            logger.info(f"Entrega própria: R$ {delivery_fee}")
+            faixa = None
+            if faixas and teto and r_lat and r_lon:
+                # Mesmas condições do bloco acima, que é quem calculou distance_km.
+                # Testar `distance_km` direto mandaria a distância 0,00 (cliente na
+                # porta da loja) para a taxa fixa em vez da primeira faixa.
+                faixa = next((f for f in faixas if distance_km <= f['ate_km']), None)
+
+            if faixa:
+                delivery_fee = faixa['valor']
+                calculation_method = f"Faixa da loja: até {faixa['ate_km']:g} km"
+                logger.info(
+                    f"Entrega própria por faixa: {distance_km:.2f} km -> R$ {delivery_fee}")
+            else:
+                delivery_fee = float(restaurant_data.get('delivery_fee') or 0.0)
+                calculation_method = "Taxa fixa do restaurante"
+                logger.info(f"Entrega própria: R$ {delivery_fee}")
             
         elif delivery_type == 'platform':
             # Plataforma calcula baseado na distância (lê do platform_settings com cache)
