@@ -400,6 +400,8 @@ def list_restaurants():
                     rp.is_open,
                     COALESCE((SELECT ROUND(AVG(r.rating)::numeric, 1) FROM restaurant_reviews r WHERE r.restaurant_id = rp.id), 0)                     AS rating,
                     COALESCE(rp.delivery_fee, 0)                AS delivery_fee,
+                    (jsonb_typeof(rp.delivery_fee_tiers) = 'array'
+                     AND jsonb_array_length(rp.delivery_fee_tiers) > 0)               AS frete_por_faixa,
                     COALESCE(rp.minimum_order, 0)                AS minimum_order,
                     rp.delivery_time                            AS delivery_time,
                     rp.delivery_type,
@@ -695,6 +697,8 @@ def get_restaurant(restaurant_id):
                     rp.is_open,
                     COALESCE((SELECT ROUND(AVG(r.rating)::numeric, 1) FROM restaurant_reviews r WHERE r.restaurant_id = rp.id), 0)                        AS rating,
                     COALESCE(rp.delivery_fee, 0)                  AS delivery_fee,
+                    (jsonb_typeof(rp.delivery_fee_tiers) = 'array'
+                     AND jsonb_array_length(rp.delivery_fee_tiers) > 0)                 AS frete_por_faixa,
                     COALESCE(rp.minimum_order, 0)                 AS minimum_order,
                     rp.delivery_time                              AS delivery_time,
                     rp.phone,
