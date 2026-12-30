@@ -2970,6 +2970,14 @@ def get_available_orders():
                     logger.warning("Falha ao estimar o ganho da oferta: %s", _e_ganho)
                     order_dict.pop('km_coleta_reta', None)
                     order_dict.pop('recusas', None)
+                    # ⚠️ TEM que sair aqui tambem. Estas chaves sao internas do
+                    # calculo e nao podem chegar ao jsonify — e `passou_ever` e
+                    # uuid[], que psycopg2 entrega como objetos UUID: sobrando
+                    # no dict, o jsonify estoura com "Object of type UUID is
+                    # not JSON serializable" e derruba a LISTA INTEIRA de
+                    # pedidos do entregador. Um try que existe para "nunca
+                    # derrubar a lista" nao pode ser o que a derruba.
+                    order_dict.pop('passou_ever', None)
 
                 # PORTE do pedido: quantas unidades o entregador vai carregar.
                 # Hoje ele aceita às cegas e só descobre o tamanho na porta da
