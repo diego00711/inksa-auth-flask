@@ -5746,7 +5746,11 @@ def pedido_dossie(order_id):
                 "frete": frete,
                 "desconto_parceiro": d_parceiro,
                 "desconto_clube": d_clube,
-                "clube_nivel": o.get("clube_nivel"),
+                # O pedido costuma gravar clube_nivel NULO mesmo quando houve
+                # desconto do Clube (conferido no #1061: desconto 2,45 e nivel
+                # vazio). Sem a alternativa do perfil, a tela diria "Desconto do
+                # Clube" sem dizer de qual nivel -- justo o que se quer saber.
+                "clube_nivel": o.get("clube_nivel") or o.get("cliente_clube"),
                 "pago_pelo_cliente": pago,
                 "comissao_plataforma": comissao,
                 "margem_frete": margem,
