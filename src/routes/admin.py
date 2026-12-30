@@ -5401,3 +5401,432 @@ def admin_fotos_em_lote(restaurant_id):
     finally:
         if conn:
             conn.close()
+
+
+# ---------------------------------------------------------------------------
+# PEDIDOS: a lista e o DOSSIÊ de um pedido
+#
+# Até 30/12/2026 o detalhe de um pedido não existia em tela nenhuma. A aba
+# Transações do /relatorios mostra 8 colunas; `orders` tem 57. Para responder
+# "esse pedido saiu certo?" era preciso abrir o banco e escrever SQL à mão —
+# foi o que fiz no pedido #1061 da Moretti, e é essa ida ao banco que estas
+# duas rotas eliminam.
+#
+# ⚠️ `delivery_type` é atributo da LOJA, não do pedido. Escrever `o.delivery_type`
+# derrubou a rota /pedidos/andamento por um dia inteiro (ver comentário lá).
+# O pedido guarda `is_pickup`; quem entrega sai de restaurant_profiles.
+#
+# ⚠️ Todas as colunas de data de `orders` são timestamptz, então converter para
+# America/Sao_Paulo é seguro aqui — diferente de `next_run_time` do scheduler,
+# que é timestamp pelado e atrasa 3h.
+# ---------------------------------------------------------------------------
+
+def _minutos(inicio, fim):
+    """Minutos inteiros entre dois instantes; None se faltar algum dos dois.
+
+    None e 0 dizem coisas diferentes e a tela mostra cada um do seu jeito:
+    None é "essa etapa não aconteceu", 0 é "aconteceu na mesma hora".
+    """
+    if not inicio or not fim:
+        return None
+    # TRUNCA, nao arredonda: /pedidos/andamento usa floor() no SQL, e o mesmo
+    # pedido de 63min36s nao pode aparecer como 63 min num lugar e 64 noutro.
+    return int((fim - inicio).total_seconds() // 60)
+
+
+def _iso(dt):
+    """Data em ISO-8601 com fuso, que é o que o `new Date()` do navegador lê."""
+    return dt.isoformat() if dt else None
+
+
+@admin_bp.route("/pedidos", methods=["GET", "OPTIONS"])
+@admin_required
+def pedidos_lista():
+    """Lista de pedidos com busca e filtros, para a tela /pedidos do admin.
+
+    Diferente de /transactions, que devolve um pedaço do payload compartilhado
+    do painel e corta em 200: aqui a busca é por número de pedido, loja ou
+    pessoa, e a paginação é de verdade.
+    """
+    if request.method == "OPTIONS":
+        return jsonify({}), 204
+
+    date_from = (request.args.get("from") or "").strip() or None
+    date_to   = (request.args.get("to") or "").strip() or None
+    estado    = (request.args.get("status") or "").strip().lower() or None
+    loja_id   = (request.args.get("restaurant_id") or "").strip() or None
+    busca     = (request.args.get("q") or "").strip()
+    try:
+        limite = min(max(int(request.args.get("limit", 50)), 1), 200)
+    except (TypeError, ValueError):
+        limite = 50
+    try:
+        pulo = max(int(request.args.get("offset", 0)), 0)
+    except (TypeError, ValueError):
+        pulo = 0
+
+    where, params = [], []
+    if date_from:
+        where.append("(o.created_at AT TIME ZONE 'America/Sao_Paulo')::date >= %s")
+        params.append(date_from)
+    if date_to:
+        where.append("(o.created_at AT TIME ZONE 'America/Sao_Paulo')::date <= %s")
+        params.append(date_to)
+    if estado:
+        where.append("LOWER(o.status) = %s")
+        params.append(estado)
+    if loja_id:
+        where.append("o.restaurant_id = %s")
+        params.append(loja_id)
+    if busca:
+        # Só dígitos procura o NÚMERO do pedido; o resto procura gente e loja.
+        # O cast para text evita depender do tipo da coluna `numero`.
+        if busca.isdigit():
+            where.append("o.numero::text = %s")
+            params.append(busca)
+        else:
+            where.append("(rp.restaurant_name ILIKE %s"
+                         " OR CONCAT_WS(' ', cp.first_name, cp.last_name) ILIKE %s"
+                         " OR CONCAT_WS(' ', dp.first_name, dp.last_name) ILIKE %s)")
+            params.extend(["%" + busca + "%"] * 3)
+    where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({"status": "error", "message": "Banco indisponível."}), 500
+    try:
+        # ⚠️ Sem _fetchall aqui, pelo mesmo motivo da rota /pedidos/andamento:
+        # ele devolve [] quando a query quebra, e lista vazia não pode ter a
+        # mesma cara que consulta com erro.
+        with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+            cur.execute(f"""
+                SELECT o.id, o.numero, o.status, o.status_pagamento,
+                       o.created_at, o.accepted_at, o.preparing_at, o.completed_at,
+                       o.total_amount, o.total_amount_items, o.delivery_fee,
+                       o.payment_method, o.comissao_plataforma, o.margem_frete,
+                       o.desconto_clube, o.desconto_parceiro,
+                       o.payout_status, o.archived_at, o.is_pickup,
+                       rp.delivery_type AS loja_entrega_tipo,
+                       rp.restaurant_name AS loja,
+                       NULLIF(TRIM(CONCAT_WS(' ', cp.first_name, cp.last_name)), '') AS cliente,
+                       NULLIF(TRIM(CONCAT_WS(' ', dp.first_name, dp.last_name)), '') AS entregador,
+                       COUNT(*) OVER () AS total_linhas
+                  FROM {ORDERS_TABLE} o
+                  LEFT JOIN restaurant_profiles rp ON o.restaurant_id = rp.id
+                  LEFT JOIN client_profiles cp     ON o.client_id   = cp.id
+                  LEFT JOIN delivery_profiles dp   ON o.delivery_id = dp.id
+                {where_sql}
+                 ORDER BY o.created_at DESC
+                 LIMIT %s OFFSET %s
+            """, (*params, limite, pulo))
+            linhas = [dict(r) for r in cur.fetchall()]
+
+        total = _safe_int(linhas[0].get("total_linhas")) if linhas else 0
+        itens = []
+        for r in linhas:
+            r.pop("total_linhas", None)
+            itens.append({
+                "id": str(r["id"]),
+                "numero": r.get("numero"),
+                "status": r.get("status"),
+                "status_pagamento": r.get("status_pagamento"),
+                "created_at": _iso(r.get("created_at")),
+                "completed_at": _iso(r.get("completed_at")),
+                "loja": r.get("loja") or "—",
+                "cliente": r.get("cliente") or "—",
+                "entregador": r.get("entregador"),
+                "quem_entrega": _quem_entrega(r.get("loja_entrega_tipo"), r.get("is_pickup")),
+                "total_amount": _safe_float(r.get("total_amount")),
+                "total_itens": _safe_float(r.get("total_amount_items")),
+                "delivery_fee": _safe_float(r.get("delivery_fee")),
+                "payment_method": r.get("payment_method") or "—",
+                "comissao": _safe_float(r.get("comissao_plataforma")),
+                "margem_frete": _safe_float(r.get("margem_frete")),
+                "desconto_clube": _safe_float(r.get("desconto_clube")),
+                "desconto_parceiro": _safe_float(r.get("desconto_parceiro")),
+                "payout_status": r.get("payout_status"),
+                "arquivado": bool(r.get("archived_at")),
+                "min_ate_aceite": _minutos(r.get("created_at"), r.get("accepted_at")),
+                "min_total": _minutos(r.get("created_at"), r.get("completed_at")),
+            })
+
+        return jsonify({"status": "success", "data": {
+            "itens": itens, "total": total, "limit": limite, "offset": pulo,
+        }}), 200
+    except Exception as e:
+        logging.exception("Falha ao listar pedidos no admin")
+        return jsonify({"status": "error", "message": str(e)}), 500
+    finally:
+        conn.close()
+
+
+def _quem_entrega(delivery_type, is_pickup):
+    """Quem leva o pedido, em uma palavra que a tela possa mostrar crua."""
+    if is_pickup:
+        return "retirada"
+    return "loja" if (delivery_type or "").lower() == "own" else "plataforma"
+
+
+@admin_bp.route("/pedidos/<uuid:order_id>", methods=["GET", "OPTIONS"])
+@admin_required
+def pedido_dossie(order_id):
+    """TUDO que o banco sabe sobre um pedido, numa resposta só.
+
+    Reúne o que antes exigia cinco consultas à mão: o pedido, as pessoas, os
+    itens, a decomposição do dinheiro, a linha do tempo, o cupom, os repasses
+    e a ocorrência, se houve.
+
+    ⚠️ Esta rota é de LEITURA. Arquivar e devolver à fila continuam nas suas
+    próprias rotas, com os seus próprios registros de auditoria.
+    """
+    if request.method == "OPTIONS":
+        return jsonify({}), 204
+
+    # Import na mesma edição do uso: normalizar() aguenta os TRÊS formatos em
+    # que `orders.items` aparece (lista, string JSON e {"items": [...]}), e
+    # produtos_do_pedido() ainda tira a linha sintética de "Taxa de Entrega".
+    from ..utils.pedido_itens import normalizar, produtos_do_pedido
+
+    oid = str(order_id)
+    conn = get_db_connection()
+    if not conn:
+        return jsonify({"status": "error", "message": "Banco indisponível."}), 500
+    try:
+        with conn.cursor(cursor_factory=psycopg2.extras.DictCursor) as cur:
+            cur.execute(f"""
+                SELECT o.*,
+                       rp.restaurant_name AS loja_nome,
+                       rp.phone           AS loja_telefone,
+                       rp.delivery_type   AS loja_entrega_tipo,
+                       rp.fundador        AS loja_fundador,
+                       rp.fundador_ate    AS loja_fundador_ate,
+                       NULLIF(TRIM(CONCAT_WS(' ', cp.first_name, cp.last_name)), '') AS cliente_nome,
+                       cp.phone       AS cliente_telefone,
+                       cp.club_level  AS cliente_clube,
+                       NULLIF(TRIM(CONCAT_WS(' ', dp.first_name, dp.last_name)), '') AS entregador_nome,
+                       dp.phone        AS entregador_telefone,
+                       dp.vehicle_type AS entregador_veiculo
+                  FROM {ORDERS_TABLE} o
+                  LEFT JOIN restaurant_profiles rp ON o.restaurant_id = rp.id
+                  LEFT JOIN client_profiles cp     ON o.client_id   = cp.id
+                  LEFT JOIN delivery_profiles dp   ON o.delivery_id = dp.id
+                 WHERE o.id = %s
+            """, (oid,))
+            linha = cur.fetchone()
+            if not linha:
+                return jsonify({"status": "error", "message": "Pedido não encontrado."}), 404
+            o = dict(linha)
+
+            cur.execute("""
+                SELECT status, de_status, message, created_at
+                  FROM order_status_events
+                 WHERE order_id = %s
+                 ORDER BY created_at ASC
+            """, (oid,))
+            eventos = [dict(r) for r in cur.fetchall()]
+
+            # O cupom sai de coupon_redemptions; `paid_by` é quem BANCA o
+            # desconto (a loja, saindo do repasse dela, ou a plataforma).
+            cur.execute("""
+                SELECT c.code, c.discount_type, c.discount_value, c.paid_by,
+                       c.somente_digitado, cr.created_at
+                  FROM coupon_redemptions cr
+                  JOIN coupons c ON c.id = cr.coupon_id
+                 WHERE cr.order_id = %s
+            """, (oid,))
+            cupons = [dict(r) for r in cur.fetchall()]
+
+            # O repasse de VERDADE, já liquidado. `payout_status` do pedido diz
+            # a intenção; payout_items diz o que de fato foi pago e por quem.
+            cur.execute("""
+                SELECT pi.partner_type, pi.gross_amount, pi.fee, pi.net_amount,
+                       pi.payout_id, p.status AS payout_status, p.created_at
+                  FROM payout_items pi
+                  LEFT JOIN payouts p ON p.id = pi.payout_id
+                 WHERE pi.order_id = %s
+            """, (oid,))
+            repasses = [dict(r) for r in cur.fetchall()]
+
+            cur.execute("""
+                SELECT reason, notes, resolution, outcome, fault,
+                       refund_amount, refund_status, courier_charge,
+                       created_at, resolved_at, auto_decided
+                  FROM delivery_incidents
+                 WHERE order_id = %s
+                 ORDER BY created_at ASC
+            """, (oid,))
+            ocorrencias = [dict(r) for r in cur.fetchall()]
+
+        itens_crus = normalizar(o.get("items"))
+        produtos   = produtos_do_pedido(o.get("items"))
+
+        # --- o dinheiro, na ordem em que ele acontece -----------------------
+        itens_v    = _safe_float(o.get("total_amount_items"))
+        frete      = _safe_float(o.get("delivery_fee"))
+        d_parceiro = _safe_float(o.get("desconto_parceiro"))
+        d_clube    = _safe_float(o.get("desconto_clube"))
+        pago       = _safe_float(o.get("total_amount"))
+        comissao   = _safe_float(o.get("comissao_plataforma"))
+        margem     = _safe_float(o.get("margem_frete"))
+        rep_loja   = _safe_float(o.get("valor_repassado_restaurante"))
+        rep_entreg = _safe_float(o.get("valor_repassado_entregador"))
+
+        # Confere se a conta fecha: itens + frete - descontos deve dar o pago.
+        # Diferença acima de um centavo é defeito, e a tela precisa DIZER isso
+        # em vez de mostrar números bonitos que não somam.
+        esperado  = round(itens_v + frete - d_parceiro - d_clube, 2)
+        diferenca = round(pago - esperado, 2)
+
+        dados = {
+            "id": oid,
+            "numero": o.get("numero"),
+            "status": o.get("status"),
+            "status_pagamento": o.get("status_pagamento"),
+            "arquivado": bool(o.get("archived_at")),
+            "cancelamento": o.get("cancellation_reason"),
+            "observacoes": o.get("notes"),
+
+            "quando": {
+                "criado": _iso(o.get("created_at")),
+                "aceito": _iso(o.get("accepted_at")),
+                "em_preparo": _iso(o.get("preparing_at")),
+                "entregue": _iso(o.get("completed_at")),
+                "atualizado": _iso(o.get("updated_at")),
+                "arquivado": _iso(o.get("archived_at")),
+                "loja_parada_desde": _iso(o.get("loja_parado_at")),
+                "prep_estimado_min": _safe_int(o.get("estimated_prep_time")) or None,
+            },
+            # Os vãos entre as etapas, que é o que se olha para saber onde
+            # o pedido demorou. None = a etapa não aconteceu.
+            "tempos_min": {
+                "ate_aceite":  _minutos(o.get("created_at"),   o.get("accepted_at")),
+                "ate_preparo": _minutos(o.get("accepted_at"),  o.get("preparing_at")),
+                "na_entrega":  _minutos(o.get("preparing_at"), o.get("completed_at")),
+                "total":       _minutos(o.get("created_at"),   o.get("completed_at")),
+            },
+
+            "loja": {
+                "id": str(o.get("restaurant_id")) if o.get("restaurant_id") else None,
+                "nome": o.get("loja_nome") or o.get("restaurant_name") or "—",
+                "telefone": o.get("loja_telefone"),
+                "fundador": bool(o.get("loja_fundador")),
+                "fundador_ate": _iso(o.get("loja_fundador_ate")) if hasattr(o.get("loja_fundador_ate"), "isoformat") else o.get("loja_fundador_ate"),
+            },
+            "cliente": {
+                "id": str(o.get("client_id")) if o.get("client_id") else None,
+                "nome": o.get("cliente_nome") or o.get("client_name") or "—",
+                "telefone": o.get("cliente_telefone"),
+                "clube": o.get("cliente_clube"),
+            },
+            "entregador": {
+                "id": str(o.get("delivery_id")) if o.get("delivery_id") else None,
+                "nome": o.get("entregador_nome") or o.get("deliveryman_name"),
+                "telefone": o.get("entregador_telefone"),
+                "veiculo": o.get("entregador_veiculo"),
+            },
+
+            "entrega": {
+                "quem": _quem_entrega(o.get("loja_entrega_tipo"), o.get("is_pickup")),
+                "retirada": bool(o.get("is_pickup")),
+                "endereco": o.get("delivery_address"),
+                "distancia_km": _safe_float(o.get("delivery_distance_km")) or None,
+                "lat": _safe_float(o.get("client_latitude")) or None,
+                "lng": _safe_float(o.get("client_longitude")) or None,
+                "origem_coord": o.get("client_coord_origem"),
+                "peso_kg": _safe_float(o.get("peso_total_kg")) or None,
+                "confirmada_por": o.get("delivery_confirmed_by"),
+                "nota_confirmacao": o.get("delivery_confirm_note"),
+                "tentativas_codigo": _safe_int(o.get("code_attempts")),
+                "recusas_na_oferta": _safe_int(o.get("offer_pass_count")),
+                "restricao_idade": bool(o.get("age_restricted")),
+            },
+
+            "dinheiro": {
+                "itens": itens_v,
+                "frete": frete,
+                "desconto_parceiro": d_parceiro,
+                "desconto_clube": d_clube,
+                "clube_nivel": o.get("clube_nivel"),
+                "pago_pelo_cliente": pago,
+                "comissao_plataforma": comissao,
+                "margem_frete": margem,
+                "repasse_loja": rep_loja,
+                "repasse_entregador": rep_entreg,
+                "fica_na_inksa": round(comissao + margem, 2),
+                "forma": o.get("payment_method"),
+                "gateway": o.get("payment_provider"),
+                "troco_para": _safe_float(o.get("change_for")) or None,
+                "transacao": o.get("id_transacao_mp"),
+                "soma_esperada": esperado,
+                "diferenca": diferenca,
+                "conta_fecha": abs(diferenca) < 0.011,
+            },
+
+            "repasse": {
+                "status": o.get("payout_status"),
+                "payout_loja": str(o.get("restaurant_payout_id")) if o.get("restaurant_payout_id") else None,
+                "payout_entregador": str(o.get("delivery_payout_id")) if o.get("delivery_payout_id") else None,
+                "itens": [{
+                    "parte": r.get("partner_type"),
+                    "bruto": _safe_float(r.get("gross_amount")),
+                    "taxa": _safe_float(r.get("fee")),
+                    "liquido": _safe_float(r.get("net_amount")),
+                    "status": r.get("payout_status"),
+                    "quando": _iso(r.get("created_at")),
+                } for r in repasses],
+            },
+
+            "codigos": {
+                "coleta": o.get("pickup_code"),
+                "entrega": o.get("delivery_code"),
+                "verificacao": o.get("verification_code"),
+            },
+
+            "itens": [{
+                "nome": i.get("title") or i.get("name") or "—",
+                "qtd": _safe_int(i.get("quantity") or i.get("qty") or 1),
+                "preco": _safe_float(i.get("price") or i.get("unit_price")),
+                "observacao": i.get("notes") or i.get("observacao"),
+                # `opcoes` e como o checkout realmente grava (conferido no #1061
+                # da Moretti). Os outros dois nomes ficam porque ha tres caminhos
+                # de criacao de pedido e cada um grava do seu jeito.
+                "adicionais": i.get("opcoes") or i.get("addons") or i.get("adicionais") or [],
+            } for i in produtos if isinstance(i, dict)],
+            "itens_brutos": len(itens_crus),
+
+            "linha_do_tempo": [{
+                "de": e.get("de_status"),
+                "para": e.get("status"),
+                "mensagem": e.get("message"),
+                "quando": _iso(e.get("created_at")),
+            } for e in eventos],
+
+            "cupons": [{
+                "codigo": c.get("code"),
+                "tipo": c.get("discount_type"),
+                "valor": _safe_float(c.get("discount_value")),
+                "bancado_por": c.get("paid_by"),
+                "somente_digitado": bool(c.get("somente_digitado")),
+                "quando": _iso(c.get("created_at")),
+            } for c in cupons],
+
+            "ocorrencias": [{
+                "motivo": x.get("reason"),
+                "notas": x.get("notes"),
+                "resolucao": x.get("resolution"),
+                "desfecho": x.get("outcome"),
+                "culpa": x.get("fault"),
+                "estorno": _safe_float(x.get("refund_amount")),
+                "estorno_status": x.get("refund_status"),
+                "cobranca_entregador": _safe_float(x.get("courier_charge")),
+                "automatica": bool(x.get("auto_decided")),
+                "quando": _iso(x.get("created_at")),
+                "resolvida_em": _iso(x.get("resolved_at")),
+            } for x in ocorrencias],
+        }
+        return jsonify({"status": "success", "data": dados}), 200
+    except Exception as e:
+        logging.exception("Falha ao montar o dossiê do pedido %s", oid)
+        return jsonify({"status": "error", "message": str(e)}), 500
+    finally:
+        conn.close()

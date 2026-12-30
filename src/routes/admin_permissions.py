@@ -16,6 +16,8 @@ VALID_ROLES = {"super_admin", "admin", "operator", "viewer"}
 # mas não está aqui, ela fica impossível de conceder (some pra admin não-super).
 VALID_PAGES = {
     "dashboard", "metricas", "prontidao", "carrinhos", "nunca_pediu",
+    # 30/12/2026: a tela de Pedidos, com o dossie de cada pedido.
+    "pedidos",
     "usuarios", "restaurantes", "prospeccao", "avaliacoes", "gamificacao",
     "banners", "cupons", "recompensas", "clube", "social",
     # `indicacoes` estava faltando desde que a tela nasceu — exatamente o furo
