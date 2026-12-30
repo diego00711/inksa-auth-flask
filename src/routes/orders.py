@@ -2448,6 +2448,10 @@ def _run_dispatch_tick(cur, settings):
         if od['offer_courier_id'] and od['offer_courier_id'] not in passed:
             passed.append(od['offer_courier_id'])
             _passou_agora = True
+        # Quem acabou de deixar vencer. Vai para a lista PERMANENTE abaixo, que
+        # nao zera — e por isso consegue lembrar, na hora do aceite, que o bonus
+        # de escalada foi causado por ele mesmo.
+        _quem_passou = od['offer_courier_id'] if _passou_agora else None
 
         # ESCOLHA DO ENTREGADOR — nota composta.
         # Os filtros do WHERE são DUROS (raio, cooldown, cadastro): quem não
@@ -2574,12 +2578,21 @@ def _run_dispatch_tick(cur, settings):
                       SET offer_courier_id = %s,
                           offer_expires_at = NOW() + make_interval(secs => %s),
                           offer_passed_ids = %s::uuid[],
+                          -- Lista PERMANENTE de quem deixou vencer. Nao zera nunca:
+                          -- e ela que nega o bonus a quem o causou.
+                          offer_passed_ever_ids = CASE
+                              WHEN %s::uuid IS NULL THEN offer_passed_ever_ids
+                              WHEN %s::uuid = ANY(offer_passed_ever_ids)
+                                   THEN offer_passed_ever_ids
+                              ELSE array_append(offer_passed_ever_ids, %s::uuid)
+                          END,
                           -- ⚠️ NAO zera junto com a lista acima: e exatamente
                           -- esse o ponto. Ver a migracao
                           -- add_offer_pass_count_to_orders.
                           offer_pass_count = offer_pass_count + %s
                     WHERE id = %s""",
                 (cand['user_id'], offer_seconds, passed,
+                 _quem_passou, _quem_passou, _quem_passou,
                  1 if _passou_agora else 0, od['id']),
             )
             # A oferta só serve se o dono souber que a tem. Ver a explicação
@@ -2593,6 +2606,14 @@ def _run_dispatch_tick(cur, settings):
                 """UPDATE orders
                       SET offer_courier_id = NULL, offer_expires_at = NULL,
                           offer_passed_ids = '{}'::uuid[],
+                          -- Lista PERMANENTE de quem deixou vencer. Nao zera nunca:
+                          -- e ela que nega o bonus a quem o causou.
+                          offer_passed_ever_ids = CASE
+                              WHEN %s::uuid IS NULL THEN offer_passed_ever_ids
+                              WHEN %s::uuid = ANY(offer_passed_ever_ids)
+                                   THEN offer_passed_ever_ids
+                              ELSE array_append(offer_passed_ever_ids, %s::uuid)
+                          END,
                           -- A recusa que ACABOU de acontecer conta aqui tambem.
                           -- Este e o caminho da noite vazia: a oferta vence e
                           -- nao ha segundo candidato. Sem esta linha, o unico
@@ -2600,7 +2621,8 @@ def _run_dispatch_tick(cur, settings):
                           -- sem o pedido valer um centavo a mais.
                           offer_pass_count = offer_pass_count + %s
                     WHERE id = %s""",
-                (1 if _passou_agora else 0, od['id']),
+                (_quem_passou, _quem_passou, _quem_passou,
+                 1 if _passou_agora else 0, od['id']),
             )
 
 
@@ -2837,6 +2859,9 @@ def get_available_orders():
                     -- antes. Ver _estimar_ganho_da_oferta logo abaixo.
                     {_col_coleta} AS km_coleta_reta,
                     COALESCE(o.offer_pass_count, 0) AS recusas,
+                    -- Quem ja deixou a oferta DESTE pedido vencer. Sem %s de
+                    -- proposito (ver comentario no bloco do ganho estimado).
+                    COALESCE(o.offer_passed_ever_ids, ARRAY[]::uuid[]) AS passou_ever,
                     o.items,
                     o.status,
                     o.created_at,
@@ -2907,6 +2932,27 @@ def get_available_orders():
                 try:
                     _km_c = order_dict.pop('km_coleta_reta', None)
                     _rec = int(order_dict.pop('recusas', 0) or 0)
+
+                    # 🔒 A TRAVA: quem deixou esta oferta vencer nao leva o
+                    # bonus que a propria espera criou.
+                    #
+                    # Sem isto, ignorar a oferta pagava: o motor zera
+                    # `offer_passed_ids` quando esgota os elegiveis (senao o
+                    # pedido morreria), entao o mesmo entregador volta a receber
+                    # a oferta — e como `offer_pass_count` NAO zera, voltava
+                    # mais cara. Com um unico entregador na praca, bastava nao
+                    # apertar nada por 60s para a corrida valer R$ 1,50 a mais,
+                    # ate o teto. Esperar rendia R$ 90/h; rodar rende ~R$ 30/h.
+                    #
+                    # Ele CONTINUA recebendo a oferta — so nao recebe o bonus.
+                    # Barra-lo seria matar a corrida nas noites de um entregador
+                    # so, que e exatamente o que a escalada existe para evitar.
+                    #
+                    # Comparacao por str: a coluna e uuid[] e psycopg2 pode
+                    # devolver UUID ou str conforme o adaptador registrado.
+                    _ever = order_dict.pop('passou_ever', None) or []
+                    if str(user_id) in [str(x) for x in _ever]:
+                        _rec = 0
                     _km_rua = None
                     if _km_c is not None and float(_km_c) >= 0:
                         _km_rua = round(float(_km_c) * _fator_rua, 2)
@@ -2979,9 +3025,16 @@ def decline_order_by_delivery(order_id):
                 """UPDATE orders
                       SET offer_courier_id = NULL, offer_expires_at = NULL,
                           offer_passed_ids = array_append(offer_passed_ids, %s::uuid),
+                          -- Mesma regra do vencimento: quem recusa nao leva o
+                          -- bonus que a propria recusa criou.
+                          offer_passed_ever_ids = CASE
+                              WHEN %s::uuid = ANY(offer_passed_ever_ids)
+                                   THEN offer_passed_ever_ids
+                              ELSE array_append(offer_passed_ever_ids, %s::uuid)
+                          END,
                           offer_pass_count = offer_pass_count + 1
                     WHERE id = %s AND offer_courier_id = %s::uuid""",
-                (user_id, str(order_id), user_id),
+                (user_id, user_id, user_id, str(order_id), user_id),
             )
             conn.commit()
         return jsonify({
@@ -3198,7 +3251,29 @@ def accept_order_by_delivery(order_id):
                         _fator = 1.4
                     _km_coleta = round(_km_reta * _fator, 2)
 
-                _recusas = int(updated_order.get('offer_pass_count') or 0)
+                # 🔒 Mesma trava da lista, no lugar onde o dinheiro e
+                # gravado. As duas TEM que concordar: se a tela promete um
+                # valor e o aceite paga outro, vira promessa falsa.
+                #
+                # ⚠️ `delivery_profile_id` e `delivery_profiles.id`, e a lista
+                # guarda `delivery_profiles.user_id` — sao valores DIFERENTES
+                # nos 35 perfis (conferido no banco em 30/12/2026). Comparar os
+                # dois direto faria a trava nunca disparar e parecer instalada.
+                cur.execute(
+                    """SELECT EXISTS (
+                             SELECT 1
+                               FROM delivery_profiles dp, orders o
+                              WHERE dp.id = %s AND o.id = %s
+                                AND dp.user_id = ANY(
+                                    COALESCE(o.offer_passed_ever_ids,
+                                             '{}'::uuid[]))
+                           ) AS ja_passou""",
+                    (delivery_profile_id, str(order_id)))
+                _r_jp = cur.fetchone()
+                _ja_passou = bool(_r_jp and _r_jp['ja_passou'])
+
+                _recusas = 0 if _ja_passou else int(
+                    updated_order.get('offer_pass_count') or 0)
                 _fee_ok = float(updated_order.get('delivery_fee') or 0)
                 _novo = float(_ccp(updated_order.get('delivery_distance_km'),
                                    delivery_fee=_fee_ok,
