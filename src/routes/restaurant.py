@@ -298,7 +298,27 @@ def handle_profile():
             # que faz o cálculo voltar para a taxa fixa.
             if 'delivery_fee_tiers' in updates:
                 from ..utils.frete import faixas_validas as _fv
-                updates['delivery_fee_tiers'] = _fv(updates['delivery_fee_tiers']) or None
+                _faixas = _fv(updates['delivery_fee_tiers']) or None
+                # ⚠️ Json(), NÃO a lista crua — a coluna é jsonb.
+                #
+                # 29/12/2026: a Moretti Burger não conseguia salvar NADA no
+                # perfil, nem a chave PIX. Toda tentativa voltava
+                # "can't adapt type 'dict'" na cara dela, porque o 500 devolve
+                # str(e). Ela era a única loja da plataforma com faixas
+                # cadastradas, então o defeito nasceu junto com a funcionalidade
+                # e atingia uma loja só — invisível para todas as outras.
+                #
+                # psycopg2 não sabe adaptar `dict`: uma lista de dicts vira
+                # tentativa de ARRAY e estoura antes de chegar no banco. O
+                # `opening_hours` logo abaixo já tinha esse cuidado; este campo
+                # nasceu sem. Qualquer jsonb novo PRECISA passar por Json().
+                #
+                # `None` fica None de propósito: Json(None) gravaria o jsonb
+                # 'null', que não é NULL — e o cálculo de frete testa
+                # `jsonb_typeof(...) = 'array'`, logo veria lixo onde deveria
+                # ver ausência e cair na taxa fixa.
+                updates['delivery_fee_tiers'] = (
+                    psycopg2.extras.Json(_faixas) if _faixas else None)
 
             if 'own_delivery_radius_km' in updates:
                 _r = updates['own_delivery_radius_km']
