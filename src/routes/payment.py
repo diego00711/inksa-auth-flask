@@ -1075,6 +1075,25 @@ def criar_preferencia_mercado_pago():
             supabase_client.table('orders').update({
                 'total_amount': order_data['total_amount'],
                 'desconto_parceiro': round(desconto_parceiro, 2),
+                # 30/12/2026 -- O BENEFICIO DO CLUBE AGORA FICA GRAVADO.
+                #
+                # Ate aqui ele nao tinha coluna nenhuma: `desconto_parceiro` e
+                # o cupom DA LOJA (sai do repasse dela), e o desconto de nivel
+                # + frete gratis saem da PLATAFORMA. So dava para saber
+                # subtraindo itens + frete - total - desconto_parceiro.
+                #
+                # ⚠️ O LIQUIDO JA ESTAVA CERTO -- o que faltava era o NOME.
+                # `platformNet` do /dashboard e `platformRevenueToday` do /tv
+                # sempre descontaram o beneficio, porque total_amount ja vem
+                # liquido dele. So que ele caia inteiro dentro de `unassigned`,
+                # rotulado "pedido sem rateio": um custo CONHECIDO aparecia
+                # como se fosse defeito de rateio a investigar. Em dezembro/2026
+                # foram R$ 67,08 assim, e unassigned + clube dava exatamente 0.
+                # Gravado aqui, o relatorio passa a dizer quanto foi e de quem.
+                # Ver utils/club.py (calculo) e admin.py (_build_dashboard_payload,
+                # /transactions e /reports/export, que agora leem esta coluna).
+                'desconto_clube': round(club_discount, 2),
+                'clube_nivel': club_level_name,
             }).eq('id', pedido_id).execute()
             if applied_coupon_id:
                 # client_profile_id + pedido: é o que registra QUEM usou, e sem

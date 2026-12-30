@@ -344,6 +344,19 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10,
     rev_row = _fetchrow(conn, f"""
         SELECT COALESCE(SUM(comissao_plataforma),0) AS commission,
                COALESCE(SUM(margem_frete),0)        AS margin,
+               -- 30/12/2026: o beneficio do Clube (desconto de nivel + frete
+               -- gratis) sai da PLATAFORMA. Ate ter coluna propria ele caia
+               -- inteiro dentro de `unassigned`, que e rotulado como "pedido
+               -- sem rateio" -- ou seja, um custo conhecido aparecia como se
+               -- fosse defeito de rateio. Em dezembro/2026 foram R$ 67,08.
+               COALESCE(SUM(desconto_clube),0)      AS club_discount,
+               -- A MESMA soma, mas so dos pedidos COM rateio. E com esta que
+               -- `unassigned` se concilia: ele tambem ignora pedido sem rateio.
+               -- Hoje as duas dao igual (nenhum pedido tem desconto do Clube e
+               -- rateio zerado ao mesmo tempo), mas sem este recorte a conta
+               -- platformUnexplained passaria a mentir no dia em que tiver.
+               COALESCE(SUM(CASE WHEN tem_rateio THEN desconto_clube
+                                 ELSE 0 END),0)     AS club_discount_rateado,
                COALESCE(SUM(CASE WHEN tem_rateio THEN
                      total_amount
                      - COALESCE(comissao_plataforma,0)
@@ -356,7 +369,7 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10,
                COALESCE(SUM(CASE WHEN tem_rateio OR dinheiro_sem_entregador THEN 0
                                  ELSE total_amount END),0) AS no_split_amount
           FROM (
-            SELECT total_amount, comissao_plataforma, margem_frete,
+            SELECT total_amount, comissao_plataforma, margem_frete, desconto_clube,
                    valor_repassado_restaurante, valor_repassado_entregador,
                    (COALESCE(comissao_plataforma,0) <> 0
                     OR COALESCE(margem_frete,0) <> 0
@@ -386,6 +399,18 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10,
     payload["kpis"]["platformRevenue"] = round(_commission + _margin, 2)
     payload["kpis"]["platformUnassigned"] = _unassigned
     payload["kpis"]["platformNet"] = round(_commission + _margin + _unassigned, 2)
+    # ⚠️ CHAVES NOVAS, as de cima ficam como estavam (a tela ja le aquelas, e
+    # mudar o significado de uma delas foi o que quebrou o /dashboard antes).
+    #
+    # platformClubDiscount NOMEIA o que a plataforma bancou de Clube.
+    # platformUnexplained e o que sobra de `unassigned` DEPOIS de descontar o
+    # Clube: se der ~0, todo o "sem rateio" era beneficio e nao ha defeito
+    # nenhum a investigar. Era exatamente o caso em dezembro/2026
+    # (unassigned -67,08 + clube 67,08 = 0,00).
+    _club = round(_safe_float(rev_row.get("club_discount")), 2)
+    payload["kpis"]["platformClubDiscount"] = _club
+    payload["kpis"]["platformUnexplained"] = round(
+        _unassigned + round(_safe_float(rev_row.get("club_discount_rateado")), 2), 2)
     payload["kpis"]["platformNoSplitCount"] = _safe_int(rev_row.get("no_split_count"), default=0)
     payload["kpis"]["platformNoSplitAmount"] = round(_safe_float(rev_row.get("no_split_amount")), 2)
 
@@ -456,7 +481,7 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10,
                rp.restaurant_name AS restaurant_name,
                o.total_amount, o.status, o.created_at,
                o.payment_method,
-               o.comissao_plataforma, o.margem_frete
+               o.comissao_plataforma, o.margem_frete, o.desconto_clube
           FROM {ORDERS_TABLE} o
           LEFT JOIN client_profiles cp     ON o.client_id = cp.id
           LEFT JOIN restaurant_profiles rp ON o.restaurant_id = rp.id
@@ -472,6 +497,12 @@ def _build_dashboard_payload(conn, date_from=None, date_to=None, limit=10,
         "payment_method": r.get("payment_method") or "—",
         "platform_commission": _safe_float(r.get("comissao_plataforma")),
         "delivery_margin": _safe_float(r.get("margem_frete")),
+        # Alimenta a aba Transacoes da tela de Relatorios, que monta as colunas
+        # a partir das chaves deste dict (Object.keys da primeira linha). Sem
+        # esta chave nao havia como ver, pedido a pedido, quanto a plataforma
+        # bancou de Clube -- so a comissao bruta aparecia, e ela sozinha mente:
+        # no pedido #1061 a comissao foi R$ 6,14 e a receita real, R$ 3,69.
+        "club_discount": _safe_float(r.get("desconto_clube")),
         "status": r.get("status") or "desconhecido",
         "created_at": r["created_at"].isoformat() if r.get("created_at") else None,
     } for r in recent_rows]
@@ -1385,6 +1416,7 @@ def admin_tv_stats():
             SELECT COALESCE(SUM(total_amount),0)        AS revenue,
                    COALESCE(SUM(comissao_plataforma),0) AS commission,
                    COALESCE(SUM(margem_frete),0)        AS margin,
+                   COALESCE(SUM(desconto_clube),0)      AS club_discount,
                    COALESCE(SUM(CASE WHEN tem_rateio THEN
                          total_amount
                          - COALESCE(comissao_plataforma,0)
@@ -1393,7 +1425,7 @@ def admin_tv_stats():
                          - COALESCE(valor_repassado_entregador,0)
                        ELSE 0 END),0)                   AS unassigned
               FROM (
-                SELECT total_amount, comissao_plataforma, margem_frete,
+                SELECT total_amount, comissao_plataforma, margem_frete, desconto_clube,
                        valor_repassado_restaurante, valor_repassado_entregador,
                        (COALESCE(comissao_plataforma,0) <> 0
                         OR COALESCE(margem_frete,0) <> 0
@@ -1410,6 +1442,7 @@ def admin_tv_stats():
             + _safe_float(today.get("margin"))
             + _safe_float(today.get("unassigned")), 2
         )
+        club_today = round(_safe_float(today.get("club_discount")), 2)
 
         # "Online" não quer dizer que recebe pedido. `aptos` aplica a mesma
         # trava do motor de despacho; a diferença entre os dois é gente que
@@ -1447,6 +1480,10 @@ def admin_tv_stats():
             "ordersInProgress":     k.get("ordersInProgress", 0),
             "revenueToday":         revenue_today,
             "platformRevenueToday": platform_today,
+            # Chave nova: quanto do dia saiu do nosso bolso em beneficio do
+            # Clube. `platformRevenueToday` ja vinha liquido (desconta, porque
+            # total_amount ja vem com o desconto), mas sem dizer QUANTO era.
+            "clubDiscountToday":    club_today,
             "revenueTotal":         k.get("totalRevenue", 0.0),
             "platformRevenueTotal": k.get("platformNet", k.get("platformRevenue", 0.0)),
             "deliverymenOnline":    deliverymen_online,
@@ -1746,6 +1783,7 @@ def admin_reports_export():
                        SUM(COALESCE(o.total_amount, 0))                        AS total_transacionado,
                        SUM(COALESCE(o.delivery_fee, 0))                        AS frete,
                        SUM(COALESCE(o.comissao_plataforma, 0))                 AS comissao_inksa,
+                       SUM(COALESCE(o.desconto_clube, 0))                      AS desconto_clube,
                        SUM(COALESCE(o.margem_frete, 0))                        AS margem_frete_inksa,
                        SUM(COALESCE(o.valor_repassado_restaurante, 0))         AS repasse_restaurante,
                        SUM(COALESCE(o.valor_repassado_entregador, 0))          AS repasse_entregador
@@ -1758,9 +1796,11 @@ def admin_reports_export():
             headers = ["restaurante", "cnpj", "chave_pix", "tipo_chave",
                        "tipo_transacao", "pedidos",
                        "total_transacionado", "frete", "comissao_inksa",
-                       "margem_frete_inksa", "repasse_restaurante", "repasse_entregador"]
+                       "desconto_clube", "margem_frete_inksa",
+                       "repasse_restaurante", "repasse_entregador"]
             money_cols = {"total_transacionado", "frete", "comissao_inksa",
-                          "margem_frete_inksa", "repasse_restaurante", "repasse_entregador"}
+                          "desconto_clube", "margem_frete_inksa",
+                          "repasse_restaurante", "repasse_entregador"}
 
             # ENTREGADOR POR PESSOA, e só no resumo.
             #
@@ -1807,6 +1847,10 @@ def admin_reports_export():
                        COALESCE(o.delivery_fee, 0)                            AS frete,
                        COALESCE(o.total_amount, 0)                            AS total,
                        COALESCE(o.comissao_plataforma, 0)                     AS comissao_plataforma,
+                       -- Desconto do Clube: sai da PLATAFORMA, nao da loja.
+                       -- `total` ja vem liquido dele; esta coluna diz QUANTO
+                       -- foi, que antes so dava pra achar subtraindo.
+                       COALESCE(o.desconto_clube, 0)                          AS desconto_clube,
                        COALESCE(o.valor_repassado_restaurante, 0)             AS repasse_restaurante,
                        COALESCE(o.valor_repassado_entregador, 0)              AS repasse_entregador,
                        COALESCE(o.margem_frete, 0)                            AS margem_frete
@@ -1826,10 +1870,11 @@ def admin_reports_export():
             # o nome colado em cada linha de pedido.
             headers = ["id", "criado_em", "restaurante", "cnpj", "status", "tipo_transacao",
                        "status_pagamento", "forma_pagamento", "total_itens", "frete",
-                       "total", "comissao_plataforma", "repasse_restaurante",
-                       "repasse_entregador", "margem_frete"]
+                       "total", "comissao_plataforma", "desconto_clube",
+                       "repasse_restaurante", "repasse_entregador", "margem_frete"]
             money_cols = {"total_itens", "frete", "total", "comissao_plataforma",
-                          "repasse_restaurante", "repasse_entregador", "margem_frete"}
+                          "desconto_clube", "repasse_restaurante",
+                          "repasse_entregador", "margem_frete"}
 
         def _br(valor):
             return f"{float(valor or 0):.2f}".replace(".", ",")
